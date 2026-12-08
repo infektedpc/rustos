@@ -6,7 +6,9 @@
 //!    `/etc/rust-init/services.toml`, else the spec's built-in
 //!    seat-manager + compositor) and spawn them.
 //! 4. Supervise until SIGTERM/SIGINT, then terminate services and
-//!    power off.
+//!    power off. Alongside, the initctl control socket (spec Part 1
+//!    item 4) serves start/stop/restart/status commands on the same
+//!    single-threaded event loop — no new threads.
 //!
 //! Two safety deviations from the spec prototype, both documented in
 //! the README: the crash-loop delay is deadline-based (the loop stays
@@ -15,6 +17,7 @@
 //! reboot the machine by accident.
 
 use polling::{Event, Events, Poller};
+use rust_init::control::{ControlServer, CONTROL_LISTENER_KEY, DEFAULT_SOCKET_PATH};
 use rust_init::manifest::Manifest;
 use rust_init::mounts::mount_virtual_filesystems;
 use rust_init::signals::{read_signals, setup_signalfd, signal_action, SignalAction};
@@ -72,29 +75,33 @@ fn load_services(manifest_path: Option<&str>) -> Vec<ServiceConfig> {
     }
 }
 
-/// Minimal argument parsing: `--manifest <path>` and `--no-mount`.
-/// `--no-mount` skips the Stage 0 mounts (for smoke-testing the
-/// binary on a dev host, where mounting would stack mounts on the
-/// live /proc, /sys, /dev, /tmp).
-fn parse_args() -> (Option<String>, bool) {
+/// Minimal argument parsing: `--manifest <path>`, `--socket <path>`
+/// and `--no-mount`. `--no-mount` skips the Stage 0 mounts (for
+/// smoke-testing the binary on a dev host, where mounting would
+/// stack mounts on the live /proc, /sys, /dev, /tmp).
+/// `--socket` overrides the initctl socket path (default
+/// `/run/rust-init.sock`); the tests point it at a temp dir.
+fn parse_args() -> (Option<String>, bool, Option<String>) {
     let mut manifest_path = None;
     let mut no_mount = false;
+    let mut socket_path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--manifest" => manifest_path = args.next(),
+            "--socket" => socket_path = args.next(),
             "--no-mount" => no_mount = true,
             other => eprintln!("[init] Ignoring unknown argument: {other}"),
         }
     }
-    (manifest_path, no_mount)
+    (manifest_path, no_mount, socket_path)
 }
 
 fn main() {
     println!("[init] Booting Rust RISC-V PID 1...");
 
     // Step 1: Mount /proc, /sys, /dev, /tmp.
-    let (manifest_path, no_mount) = parse_args();
+    let (manifest_path, no_mount, socket_path) = parse_args();
     if !no_mount {
         mount_virtual_filesystems();
     }
@@ -107,6 +114,27 @@ fn main() {
             .add(&sig_fd, Event::readable(SIGNAL_KEY))
             .expect("Fatal: failed to register signalfd with poller");
     }
+
+    // Step 2b: Bind the initctl control socket. A failure here is a
+    // warning, never fatal: PID 1 must not die over its control
+    // socket (spec Part 2: never panic in PID 1). The server runs
+    // without it; initctl just cannot connect.
+    let socket_path = socket_path.unwrap_or_else(|| DEFAULT_SOCKET_PATH.to_string());
+    let mut control = match ControlServer::bind(&socket_path) {
+        Ok(server) => {
+            if let Err(e) = server.register(&poller) {
+                eprintln!("[init] Warning: failed to register initctl socket: {e}");
+                None
+            } else {
+                println!("[init] initctl socket: {socket_path}");
+                Some(server)
+            }
+        }
+        Err(e) => {
+            eprintln!("[init] Warning: could not bind initctl socket {socket_path}: {e}");
+            None
+        }
+    };
 
     // Step 3: Load and spawn core services.
     let mut supervisor = Supervisor::new(load_services(manifest_path.as_deref()));
@@ -148,6 +176,14 @@ fn main() {
 
                 // Re-arm notification on the poller (add() is oneshot).
                 let _ = poller.modify(&sig_fd, Event::readable(SIGNAL_KEY));
+            } else if ev.key == CONTROL_LISTENER_KEY {
+                if let Some(server) = control.as_mut() {
+                    server.accept(&poller);
+                }
+            } else if let Some(server) = control.as_mut() {
+                if server.is_connection(ev.key) {
+                    server.service(&poller, ev.key, &ev, &mut supervisor);
+                }
             }
         }
 
@@ -159,6 +195,8 @@ fn main() {
     // Step 5: Clean shutdown.
     println!("[init] Terminating services...");
     supervisor.shutdown();
+    // Dropping the server unlinks the socket file.
+    drop(control);
 
     // The spec powers off unconditionally. This binary only does so
     // when it really is PID 1, so a smoke test on a dev host can

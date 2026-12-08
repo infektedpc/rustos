@@ -16,6 +16,10 @@
 //! stays responsive while waiting.
 
 use crate::manifest::{Capability, RestartPolicy, ServiceManifest};
+use crate::protocol::{
+    Command as ProtoCommand, RequestMsg, Response, ResponseMsg, ServiceState, ServiceStatus,
+    PROTOCOL_VERSION,
+};
 use rustix::io::Errno;
 use rustix::process::{wait, WaitOptions, WaitStatus};
 use std::collections::HashMap;
@@ -68,6 +72,30 @@ pub struct ManagedService {
     pub restart_at: Option<Instant>,
     /// How many times this service has been spawned.
     pub restarts: u32,
+    /// True when the operator stopped this service via initctl: the
+    /// restart policy must not respawn it until it is started again.
+    pub stopped: bool,
+    /// How this service last exited, if it has exited
+    /// ("exit code 1", "killed by signal 15", ...).
+    pub last_exit: Option<String>,
+}
+
+/// Describe a `WaitStatus` the way a human (and `initctl status`)
+/// would read it.
+fn format_wait_status(status: WaitStatus) -> String {
+    if status.exited() {
+        match status.exit_status() {
+            Some(code) => format!("exit code {code}"),
+            None => "exited".to_string(),
+        }
+    } else if status.signaled() {
+        match status.terminating_signal() {
+            Some(sig) => format!("killed by signal {sig}"),
+            None => "killed by signal".to_string(),
+        }
+    } else {
+        "exited".to_string()
+    }
 }
 
 /// The supervisor: all services plus the pid → service index map.
@@ -95,6 +123,8 @@ impl Supervisor {
                     last_start: None,
                     restart_at: None,
                     restarts: 0,
+                    stopped: false,
+                    last_exit: None,
                 })
                 .collect(),
             pid_map: HashMap::new(),
@@ -151,6 +181,9 @@ impl Supervisor {
                 svc.last_start = Some(Instant::now());
                 svc.restart_at = None;
                 svc.restarts += 1;
+                // A (re)spawn clears the operator-stopped flag: this
+                // service is running again by definition.
+                svc.stopped = false;
             }
             Err(e) => {
                 eprintln!("[init] Failed to start {name}: {e}");
@@ -223,6 +256,14 @@ impl Supervisor {
             let svc = &self.services[idx];
             (svc.config.name.clone(), svc.config.restart, svc.last_start)
         };
+        // Record how it died for `initctl status`, whatever happens next.
+        self.services[idx].last_exit = Some(format_wait_status(status));
+        // A service the operator stopped stays stopped: the policy
+        // must not respawn it. (The stop path already removed it
+        // from the pid map, so this is defense-in-depth.)
+        if self.services[idx].stopped {
+            return;
+        }
         // rustix's WaitStatus is a status word with accessors, not
         // the spec's Exited/Signaled enum — same meaning.
         let failed = if status.exited() {
@@ -253,6 +294,7 @@ impl Supervisor {
     }
 
     /// Spawn every service whose crash-loop delay has expired.
+    /// Operator-stopped services are never respawned here.
     pub fn restart_due(&mut self) {
         let now = Instant::now();
         let due: Vec<usize> = self
@@ -260,6 +302,7 @@ impl Supervisor {
             .iter()
             .enumerate()
             .filter(|(_, s)| s.child.is_none())
+            .filter(|(_, s)| !s.stopped)
             .filter(|(_, s)| s.restart_at.is_some_and(|at| at <= now))
             .map(|(i, _)| i)
             .collect();
@@ -289,5 +332,136 @@ impl Supervisor {
             svc.restart_at = None;
         }
         self.pid_map.clear();
+    }
+
+    // -- initctl control API (spec Part 1 item 4) -------------------
+
+    /// Index of the service with this name, if one is configured.
+    pub fn find(&self, name: &str) -> Option<usize> {
+        self.services.iter().position(|s| s.config.name == name)
+    }
+
+    /// One service's status snapshot, for `initctl status`.
+    pub fn service_status(&self, idx: usize) -> ServiceStatus {
+        let svc = &self.services[idx];
+        let state = if svc.child.is_some() {
+            ServiceState::Running
+        } else if svc.restart_at.is_some() {
+            ServiceState::Waiting
+        } else {
+            ServiceState::Stopped
+        };
+        ServiceStatus {
+            name: svc.config.name.clone(),
+            state,
+            pid: svc.child.as_ref().map(|c| c.id()),
+            // `restarts` counts spawns including the first; the
+            // status reports respawns after that first start.
+            restarts: svc.restarts.saturating_sub(1),
+            last_exit: svc.last_exit.clone(),
+        }
+    }
+
+    /// Status snapshots for every service, in manifest order.
+    pub fn all_status(&self) -> Vec<ServiceStatus> {
+        (0..self.services.len())
+            .map(|i| self.service_status(i))
+            .collect()
+    }
+
+    /// Spawn a stopped service by name. Errors if there is no such
+    /// service, if it is already running, or if the spawn fails.
+    pub fn start_service(&mut self, name: &str) -> Result<(), String> {
+        let idx = self
+            .find(name)
+            .ok_or_else(|| format!("unknown service '{name}'"))?;
+        if self.is_running(idx) {
+            return Err(format!("service '{name}' is already running"));
+        }
+        // A manual start cancels any pending crash-loop delay and
+        // clears the operator-stopped flag before spawning.
+        self.services[idx].restart_at = None;
+        self.services[idx].stopped = false;
+        self.spawn(idx);
+        if self.is_running(idx) {
+            Ok(())
+        } else {
+            Err(format!("failed to start service '{name}' (see init log)"))
+        }
+    }
+
+    /// Terminate a running service by name and mark it stopped, so
+    /// the restart policy does not respawn it. Errors if there is
+    /// no such service or if it is not running. Cancelling a pending
+    /// crash-loop delay counts as stopping it.
+    pub fn stop_service(&mut self, name: &str) -> Result<(), String> {
+        let idx = self
+            .find(name)
+            .ok_or_else(|| format!("unknown service '{name}'"))?;
+        if self.services[idx].child.is_some() {
+            // Take the child out, SIGKILL it, and wait synchronously
+            // so no zombie is left. SIGKILL cannot be caught, so
+            // the wait is bounded; a zombie child is reaped at once.
+            let mut child = self.services[idx].child.take().unwrap();
+            let pid = child.id();
+            let _ = child.kill();
+            let last_exit = child.wait().ok().map(|s| format!("{s}"));
+            self.pid_map.remove(&(pid as i32));
+            let svc = &mut self.services[idx];
+            svc.child = None;
+            svc.restart_at = None;
+            svc.stopped = true;
+            if let Some(exit) = last_exit {
+                svc.last_exit = Some(exit);
+            }
+            println!("[init] Stopped service: {name}");
+            Ok(())
+        } else if self.services[idx].restart_at.is_some() {
+            self.services[idx].restart_at = None;
+            self.services[idx].stopped = true;
+            println!("[init] Stopped service: {name} (was waiting to restart)");
+            Ok(())
+        } else {
+            Err(format!("service '{name}' is not running"))
+        }
+    }
+
+    /// Stop (if running) then start a service by name. Restarting
+    /// a stopped service just starts it.
+    pub fn restart_service(&mut self, name: &str) -> Result<(), String> {
+        let idx = self
+            .find(name)
+            .ok_or_else(|| format!("unknown service '{name}'"))?;
+        if self.is_running(idx) || self.services[idx].restart_at.is_some() {
+            self.stop_service(name)?;
+        }
+        self.start_service(name)
+    }
+
+    /// Answer one initctl request. A wrong protocol version, an
+    /// unknown service, or a bad command all produce an `Err`
+    /// reply — never a panic, never a crash.
+    pub fn handle_command(&mut self, req: &RequestMsg) -> ResponseMsg {
+        if req.version != PROTOCOL_VERSION {
+            return ResponseMsg::err(format!(
+                "unsupported protocol version {}, expected {PROTOCOL_VERSION}",
+                req.version
+            ));
+        }
+        let result = match &req.command {
+            ProtoCommand::Start { name } => self.start_service(name).map(|_| Response::Ok),
+            ProtoCommand::Stop { name } => self.stop_service(name).map(|_| Response::Ok),
+            ProtoCommand::Restart { name } => self.restart_service(name).map(|_| Response::Ok),
+            ProtoCommand::Status => Ok(Response::Status {
+                services: self.all_status(),
+            }),
+        };
+        match result {
+            Ok(response) => ResponseMsg {
+                version: PROTOCOL_VERSION,
+                result: response,
+            },
+            Err(message) => ResponseMsg::err(message),
+        }
     }
 }

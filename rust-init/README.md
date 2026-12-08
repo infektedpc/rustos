@@ -23,6 +23,11 @@ kernel, so it builds and tests on an ordinary Linux host.
   of starting waits 1 second before its next restart.
 - **Clean shutdown** — on SIGTERM/SIGINT, terminates every service
   and powers off (only when actually PID 1; see below).
+- **initctl control socket** — a Unix-domain socket
+  (`/run/rust-init.sock` by default) serving binary `start` /
+  `stop` / `restart` / `status` commands on the same
+  single-threaded event loop — no new threads. The `initctl`
+  client speaks the same versioned postcard protocol.
 
 ## Layout
 
@@ -30,11 +35,19 @@ kernel, so it builds and tests on an ordinary Linux host.
 - `src/manifest.rs` — TOML service manifests (`[[service]]` tables:
   `name`, `exec`, `args`, `after`, `restart`, `capabilities`).
 - `src/mounts.rs` — Stage 0 mount table + `mount_virtual_filesystems`.
+- `src/protocol.rs` — versioned postcard control messages + the
+  length-prefixed framing (protocol version 1).
+- `src/control.rs` — initctl Unix-socket server (non-blocking,
+  incremental frames, one command per connection) + the shared
+  framed-reply reader the client uses.
 - `src/signals.rs` — signalfd setup, draining, and signal → action mapping.
 - `src/supervisor.rs` — `Supervisor`: spawn, reap, restart policies,
-  crash-loop delay, shutdown.
+  crash-loop delay, shutdown, plus the initctl control API
+  (`start_service` / `stop_service` / `restart_service` /
+  `handle_command`).
 - `src/main.rs` — the PID 1 binary: mounts, signalfd, poller loop,
-  manifest loading, shutdown → reboot.
+  manifest loading, control socket, shutdown → reboot.
+- `src/bin/initctl.rs` — the `initctl` client binary.
 - `tests/` — host supervision proof (see below).
 - `examples/services.toml` — example manifest (seat-manager + compositor).
 
@@ -67,8 +80,53 @@ initramfs as `/init`):
 
 ```bash
 rustup target add riscv64gc-unknown-linux-musl
-cargo build --release --target riscv64gc-unknown-linux-musl
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER=riscv64-linux-musl-gcc
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target riscv64gc-unknown-linux-musl
 ```
+
+The `RUSTFLAGS` line is load-bearing, not optional: without it
+the musl build came out **dynamically linked** on Joel's box
+(`file` showed `dynamically linked, interpreter
+/lib/ld-musl-riscv64.so.1`), and the kernel could not exec it as
+`/init` (`Failed to execute /init (error -2)`) because the
+interpreter does not exist in a bare initramfs. With
+`+crt-static` the binary is `static-pie linked` — verify with
+`file target/riscv64gc-unknown-linux-musl/release/rust-init`
+before packing the initramfs. The same flag applies to the
+x86_64 musl build, which is how the static link is checked here
+(no RISC-V cross linker on this VM).
+
+## initctl
+
+The control socket is `/run/rust-init.sock` by default
+(`--socket <path>` overrides it, for tests and for dev hosts
+where `/run` is not writable). The server binds it at startup; a
+bind failure is a warning, never fatal — PID 1 keeps supervising
+without it.
+
+```bash
+initctl status
+initctl start <name>
+initctl stop <name>
+initctl restart <name>
+initctl [--socket <path>] status
+```
+
+`status` prints one line per service:
+
+```text
+sleeper running pid=1234 restarts=0 last_exit=-
+sleeper stopped pid=- restarts=0 last_exit=signal: 9 (SIGKILL)
+```
+
+`stop` terminates the service and marks it stopped, so the
+restart policy does not respawn it; `start` brings it back under
+a new pid. Exit code 0 on success, non-zero with the server's
+error message on failure (unknown service, already running, not
+running). The protocol is versioned postcard (version 1) over a
+length-prefixed frame; a bad frame, a wrong version, or an
+unknown service earns an `Err` reply, never a crash — and the
+server stays up afterwards.
 
 ## Running (smoke test on a dev host)
 
@@ -93,6 +151,14 @@ It never reboots unless it really is PID 1 — see the deviations.
   `waitpid` returning `ECHILD` afterwards).
 - `shutdown()` terminates every service and leaves no zombies.
 - signalfd really delivers SIGCHLD; the signal → action mapping.
+- initctl, end to end: the real `rust-init` binary over the real
+  socket, driven by the real `initctl` binary — `status` sees a
+  running service, `stop` stops it (and the Always policy does
+  not restart it), `start` brings it back under a new pid,
+  `restart` changes the pid again, an unknown service fails with
+  the server's error, and malformed bytes / an absurd frame
+  length / a wrong protocol version each earn an `Err` reply while
+  the server keeps serving afterwards.
 
 The real mount function is deliberately *not* tested: it mutates
 the mount namespace of the test process (as root it would stack
@@ -142,8 +208,6 @@ Six, all deliberate and documented in the code:
 
 - Dependency ordering & readiness (wait until seatd creates its
   Unix socket before spawning the compositor).
-- Unix-domain socket IPC (`initctl`): binary commands to start,
-  stop, or inspect services.
 - Capability enforcement (FD passing at spawn) and the seat daemon
   (spec Part 3b).
 - FDT parsing for hardware discovery.

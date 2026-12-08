@@ -13,6 +13,10 @@ path = "src/lib.rs"
 name = "rust-init"
 path = "src/main.rs"
 
+[[bin]]
+name = "initctl"
+path = "src/bin/initctl.rs"
+
 [dependencies]
 polling = "3.7"
 rustix = { version = "0.38", features = ["fs", "mount", "process", "system"] }
@@ -22,6 +26,11 @@ rustix = { version = "0.38", features = ["fs", "mount", "process", "system"] }
 nix = { version = "0.31", features = ["signal"] }
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.9"
+# Binary control protocol (initctl): postcard is the spec's first
+# choice for the Unix-socket IPC format (Part 1 item 4). `use-std`
+# is needed for `to_stdvec` (postcard 1.2 does not enable it by
+# default); `alloc` is included for the heapless-free paths.
+postcard = { version = "1", features = ["alloc", "use-std"] }
 
 [profile.release]
 opt-level = "z"     # Optimize for binary size

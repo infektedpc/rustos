@@ -13,8 +13,10 @@
 //! Unlike the bare-metal RustOS kernel, this crate targets a Linux
 //! kernel, so it builds and tests on an ordinary Linux host.
 
+pub mod control;
 pub mod manifest;
 pub mod mounts;
+pub mod protocol;
 pub mod signals;
 pub mod supervisor;
 
