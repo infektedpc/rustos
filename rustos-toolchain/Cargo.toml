@@ -1,0 +1,17 @@
+[package]
+name = "rustos-toolchain"
+version = "0.1.0"
+edition = "2021"
+description = "Checks and installs the Rust toolchain pieces needed to build a Rust operating system (targets, components, and host tools)."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "rustos-toolchain"
+path = "src/main.rs"
+
+[lib]
+name = "rustos_toolchain"
+path = "src/lib.rs"
+
+[profile.release]
+debug = false

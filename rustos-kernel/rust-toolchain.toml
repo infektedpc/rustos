@@ -1,0 +1,13 @@
+[toolchain]
+# The kernel needs nightly for the `extern "x86-interrupt"` ABI used by
+# the IDT handlers (see src/interrupts.rs). Stable rustc 1.99.1 rejects
+# that ABI (E0658, rust-lang/rust#40180). rustup selects this toolchain
+# automatically whenever cargo runs inside this directory.
+channel = "nightly"
+components = ["rust-src", "llvm-tools-preview"]
+# riscv64gc-unknown-none-elf: Phase 0 of the RISC-V port — the HAL +
+# the kernel lib's riscv64 skeleton check against it (`cargo check
+# --target riscv64gc-unknown-none-elf --lib`). The riscv64 kernel
+# *binary* is Phase 1 (no `_start` under OpenSBI yet), so the target
+# is listed here for the check, not for a boot.
+targets = ["x86_64-unknown-none", "riscv64gc-unknown-none-elf"]

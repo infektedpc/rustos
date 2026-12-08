@@ -1,0 +1,10 @@
+[package]
+name = "rustos-nic"
+version = "0.1.0"
+edition = "2021"
+description = "no_std NIC drivers for a Rust OS: PCI enumeration, Intel e1000, virtio-net"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_nic"
+path = "src/lib.rs"

@@ -1,0 +1,38 @@
+[package]
+name = "rustos-libc"
+version = "0.1.0"
+edition = "2021"
+description = "no_std userspace runtime (libc) for RustOS: raw syscall layer with a mockable backend, typed wrappers, a heap allocator over a caller-provided region, printf-style formatting, file I/O, and program startup."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_libc"
+path = "src/lib.rs"
+
+[features]
+# The global allocator (see `ALLOCATOR` in src/heap.rs): userspace
+# programs (rustos-hello, rustos-sh) enable this so libc's
+# ALLOCATOR is their `#[global_allocator]` on freestanding
+# targets. It is NOT default: the kernel also links this crate
+# and has its own global allocator (a `LockedHeap` in
+# rustos-kernel/src/memory.rs), and two `#[global_allocator]`
+# statics in one binary is a link error — so the kernel's build
+# must never see this feature.
+global-allocator = []
+# Use the `int 0x80` trap as the default syscall backend instead
+# of the `syscall` instruction (Batch 11 fallback): the kernel
+# serves both paths through the same dispatcher, but the fast
+# path needs the MSR entry (wired in Batch 11). Off by default —
+# real programs use [`RealBackend`].
+int80-backend = []
+
+[dependencies]
+# The syscall ABI (numbers, errnos, names): the single source of
+# truth, shared with the kernel and rustos-process (Batch 12).
+rustos-syscall = { path = "../rustos-syscall" }
+# The IPC message length cap, for the `msg_send` wrapper's
+# client-side validation (Batch 12).
+rustos-ipc = { path = "../rustos-ipc" }
+
+[profile.dev]
+panic = "abort"

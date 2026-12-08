@@ -1,0 +1,18 @@
+[package]
+name = "rustos-netapps"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS network applications: DHCP client, DNS resolver, ping (ICMP), minimal HTTP/1.1 client — on top of rustos-net"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_netapps"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustos-ping"
+path = "src/bin/rustos-ping.rs"
+
+[[bin]]
+name = "rustos-dns"
+path = "src/bin/rustos-dns.rs"

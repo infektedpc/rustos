@@ -1,0 +1,10 @@
+[package]
+name = "rustos-power"
+version = "0.1.0"
+edition = "2021"
+description = "no_std ACPI discovery and power control for a Rust OS: RSDP scan, SDT/RSDT/XSDT/FADT/MADT parsing, _S5 SLP_TYP extraction, S-state poweroff and reset"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_power"
+path = "src/lib.rs"

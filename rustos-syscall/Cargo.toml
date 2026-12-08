@@ -1,0 +1,13 @@
+[package]
+name = "rustos-syscall"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS syscall ABI: canonical syscall numbers, error codes, and the dispatch-table shape shared by the kernel, rustos-libc, and rustos-process. no_std, no dependencies."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_syscall"
+path = "src/lib.rs"
+
+[profile.dev]
+panic = "abort"

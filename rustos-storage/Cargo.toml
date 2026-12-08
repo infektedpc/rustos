@@ -1,0 +1,21 @@
+[package]
+name = "rustos-storage"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS storage drivers: block devices, ATA/IDE PIO, AHCI SATA, MBR/GPT partition parsing"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_storage"
+path = "src/lib.rs"
+
+[dev-dependencies]
+# Host tests only: the virtio-net driver's wire constants are
+# cross-checked against rustos-nic's (Phase 7) — a dev-dependency
+# keeps the nic crate out of the kernel build.
+rustos-nic = { path = "../rustos-nic" }
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"

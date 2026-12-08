@@ -1,0 +1,13 @@
+[package]
+name = "rustos-nvme"
+version = "0.1.0"
+edition = "2021"
+description = "NVMe driver for RustOS: controller registers, submission/completion queues, admin + I/O commands, and a BlockDevice driver."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_nvme"
+path = "src/lib.rs"
+
+[profile.dev]
+panic = "abort"
