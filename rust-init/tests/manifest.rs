@@ -1,0 +1,36 @@
+//! Manifest parsing + supervisor construction from a manifest.
+
+use rust_init::manifest::{Manifest, RestartPolicy};
+use rust_init::supervisor::Supervisor;
+
+#[test]
+fn manifest_builds_supervisor() {
+    let text = r#"
+        [[service]]
+        name = "a"
+        exec = "/bin/sleep"
+        args = ["30"]
+        restart = "Always"
+
+        [[service]]
+        name = "b"
+        exec = "/bin/true"
+    "#;
+    let manifest = Manifest::from_toml(text).unwrap();
+    let sup = Supervisor::from_manifest(&manifest);
+    assert_eq!(sup.services.len(), 2);
+    assert_eq!(sup.services[0].config.name, "a");
+    assert_eq!(sup.services[0].config.args, vec!["30".to_string()]);
+    assert_eq!(sup.services[0].config.restart, RestartPolicy::Always);
+    // The second service used the default restart policy.
+    assert_eq!(sup.services[1].config.restart, RestartPolicy::OnFailure);
+}
+
+#[test]
+fn example_manifest_loads() {
+    let manifest = Manifest::from_file("examples/services.toml").unwrap();
+    assert_eq!(manifest.service.len(), 2);
+    assert_eq!(manifest.service[0].name, "seat-manager");
+    assert_eq!(manifest.service[1].name, "compositor");
+    assert_eq!(manifest.service[1].after, vec!["seat-manager".to_string()]);
+}

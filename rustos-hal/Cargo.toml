@@ -1,0 +1,21 @@
+[package]
+name = "rustos-hal"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS hardware-abstraction layer: the trait surface the shared kernel logic calls into, so the x86_64 and riscv64 backends stay interchangeable (Phase 0 of the RISC-V port)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_hal"
+path = "src/lib.rs"
+
+# One dependency: `fdt` (0.1, pure Rust, `#![no_std]`, zero
+# dependencies) for the devicetree parser in `src/dtb.rs` (Phase 1
+# of the RISC-V port). The parser is pure byte handling — it
+# compiles for the host (tests), `x86_64-unknown-none`, and
+# `riscv64gc-unknown-none-elf` — and it is why the DTB parse is
+# host-testable at all: the kernel's riscv64 module cannot run host
+# tests, so the parse lives here and the kernel's
+# `boot_hand_from_dtb` is a thin wrapper over it.
+[dependencies]
+fdt = "0.1"

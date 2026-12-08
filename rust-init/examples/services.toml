@@ -1,0 +1,18 @@
+# Example service manifest for `rust-init`.
+#
+# Load it with: `rust-init --manifest examples/services.toml --no-mount`
+# (the --no-mount flag is for smoke-testing on a dev host; as real
+# PID 1, omit it so Stage 0 mounts /proc, /sys, /dev, /tmp first.)
+
+[[service]]
+name = "seat-manager"
+exec = "/bin/seatd"
+args = ["-g", "video"]
+restart = "Always"
+
+[[service]]
+name = "compositor"
+exec = "/bin/my-compositor"
+after = ["seat-manager"]
+restart = "OnFailure"
+capabilities = ["DeviceAccess(/dev/dri/card0)", "DeviceAccess(/dev/input)"]

@@ -1,0 +1,13 @@
+[package]
+name = "rustos-ipc"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS inter-process communication: bounded per-task mailboxes (message queues) with copy semantics. no_std, host-testable; the kernel wires Mailboxes into its syscall dispatcher."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_ipc"
+path = "src/lib.rs"
+
+[profile.dev]
+panic = "abort"

@@ -1,0 +1,5 @@
+# The kernel needs no nightly features: this crate is core-only and
+# builds on stable. rustup auto-installs the listed targets.
+[toolchain]
+channel = "stable"
+targets = ["x86_64-unknown-none", "riscv64gc-unknown-none-elf"]

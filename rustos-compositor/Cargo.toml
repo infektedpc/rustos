@@ -1,0 +1,38 @@
+[package]
+name = "rustos-compositor"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS userspace compositor (Desktop Phase 2): takes over the display, composites kernel-relayed client surfaces plus its own test rectangles onto a staging framebuffer, and blits damage to the screen."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_compositor"
+path = "src/lib.rs"
+
+# The freestanding binary: its own `_start`, no test harness (it has
+# no OS to run tests under — `cargo test` runs the library tests).
+[[bin]]
+name = "compositor"
+path = "src/bin/compositor.rs"
+test = false
+
+[dependencies]
+# The `global-allocator` feature makes libc's ALLOCATOR this
+# program's global allocator (see rustos-libc/src/heap.rs): the
+# program must NOT declare its own — that was the Batch 9 exit(1)
+# bug (a second, never-initialised allocator).
+rustos-libc = { path = "../rustos-libc", features = ["global-allocator"] }
+# The staging framebuffer: `Framebuffer` over the bin's static BSS
+# buffer, Bgr, 1024x768 (Desktop Phase 2).
+rustos-fb = { path = "../rustos-fb" }
+# The syscall ABI: surface header layout, the packing helpers, the
+# input event kinds, the pool bounds (Desktop Phase 2).
+rustos-syscall = { path = "../rustos-syscall" }
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+# Note: cargo test ignores `panic` for the test profile (it forces
+# unwinding so the harness can report failures), so the unit tests
+# still work despite panic = "abort" above.

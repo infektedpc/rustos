@@ -1,0 +1,23 @@
+# Build the program for the bare-metal target by default, linked at
+# the user code base (0xC00000) by linker.ld. Host unit tests still
+# run with an explicit host target:
+#   cargo test --target x86_64-unknown-linux-gnu
+# (plain `cargo test` would try to *run* tests on x86_64-unknown-none,
+# which has no OS to run them under.)
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+# -Tlinker.ld: link at the user code base (0xC00000).
+# -no-pie: a static ET_EXEC, not a PIE — the kernel loads the
+# segments verbatim at their linked vaddrs, with no dynamic loader
+# to apply relocations or add a load base.
+rustflags = ["-C", "link-arg=-Tlinker.ld", "-C", "link-arg=-no-pie"]
+
+[target.riscv64gc-unknown-none-elf]
+# Phase 4 of the RISC-V port: the same flags, one arch over —
+# linker-riscv.ld links at the riscv user code base (0x83000000).
+# The orchestrator builds this target explicitly
+# (`cargo build --target riscv64gc-unknown-none-elf`); the
+# default build target above stays x86_64-unknown-none.
+rustflags = ["-C", "link-arg=-Tlinker-riscv.ld", "-C", "link-arg=-no-pie"]

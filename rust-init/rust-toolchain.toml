@@ -1,0 +1,8 @@
+# `rust-init` is a Linux-userspace crate (it supervises services on a
+# Linux kernel), so it builds with the stable host toolchain — no
+# bare-metal target is pinned here. The RISC-V static target is an
+# optional manual step, not a toolchain requirement:
+# `rustup target add riscv64gc-unknown-linux-musl`, then
+# `cargo build --release --target riscv64gc-unknown-linux-musl`.
+[toolchain]
+channel = "stable"

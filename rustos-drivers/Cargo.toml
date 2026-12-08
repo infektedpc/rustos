@@ -1,0 +1,10 @@
+[package]
+name = "rustos-drivers"
+version = "0.1.0"
+edition = "2021"
+description = "no_std drivers for a Rust OS: VGA text, UART 16550, PS/2 keyboard, PIT timer"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_drivers"
+path = "src/lib.rs"

@@ -1,0 +1,175 @@
+//! `rust-init` binary — the PID 1 event loop (spec prototype §3a).
+//!
+//! 1. Mount `/proc`, `/sys`, `/dev`, `/tmp` (Stage 0).
+//! 2. Set up signalfd + epoll.
+//! 3. Load services (from `--manifest`, else
+//!    `/etc/rust-init/services.toml`, else the spec's built-in
+//!    seat-manager + compositor) and spawn them.
+//! 4. Supervise until SIGTERM/SIGINT, then terminate services and
+//!    power off.
+//!
+//! Two safety deviations from the spec prototype, both documented in
+//! the README: the crash-loop delay is deadline-based (the loop stays
+//! responsive), and the final `reboot(PowerOff)` only fires when this
+//! process really is PID 1 — so a smoke test on a dev host can never
+//! reboot the machine by accident.
+
+use polling::{Event, Events, Poller};
+use rust_init::manifest::Manifest;
+use rust_init::mounts::mount_virtual_filesystems;
+use rust_init::signals::{read_signals, setup_signalfd, signal_action, SignalAction};
+use rust_init::supervisor::{ServiceConfig, Supervisor};
+use rust_init::RestartPolicy;
+use rustix::system::{reboot, RebootCommand};
+use std::time::Instant;
+
+const SIGNAL_KEY: usize = 1;
+const DEFAULT_MANIFEST_PATH: &str = "/etc/rust-init/services.toml";
+
+/// The spec's built-in core services (§3a): seat-manager first,
+/// compositor after it.
+fn default_services() -> Vec<ServiceConfig> {
+    vec![
+        ServiceConfig {
+            name: "seat-manager".to_string(),
+            exec: "/bin/seatd".to_string(),
+            args: vec!["-g".to_string(), "video".to_string()],
+            restart: RestartPolicy::Always,
+            after: vec![],
+            capabilities: vec![],
+        },
+        ServiceConfig {
+            name: "compositor".to_string(),
+            exec: "/bin/my-compositor".to_string(),
+            args: vec![],
+            restart: RestartPolicy::OnFailure,
+            after: vec!["seat-manager".to_string()],
+            capabilities: vec![],
+        },
+    ]
+}
+
+/// Load services: `--manifest <path>` wins; otherwise
+/// `/etc/rust-init/services.toml` if it exists and parses; otherwise
+/// the built-in defaults. A bad manifest never kills PID 1 — it logs
+/// and falls back to the defaults.
+fn load_services(manifest_path: Option<&str>) -> Vec<ServiceConfig> {
+    let path = manifest_path.unwrap_or(DEFAULT_MANIFEST_PATH);
+    match Manifest::from_file(path) {
+        Ok(manifest) => {
+            println!(
+                "[init] Loaded {} service(s) from {path}",
+                manifest.service.len()
+            );
+            manifest.service.iter().map(ServiceConfig::from).collect()
+        }
+        Err(e) => {
+            if manifest_path.is_some() {
+                eprintln!("[init] Cannot load manifest {path}: {e}; using built-in services.");
+            }
+            default_services()
+        }
+    }
+}
+
+/// Minimal argument parsing: `--manifest <path>` and `--no-mount`.
+/// `--no-mount` skips the Stage 0 mounts (for smoke-testing the
+/// binary on a dev host, where mounting would stack mounts on the
+/// live /proc, /sys, /dev, /tmp).
+fn parse_args() -> (Option<String>, bool) {
+    let mut manifest_path = None;
+    let mut no_mount = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--manifest" => manifest_path = args.next(),
+            "--no-mount" => no_mount = true,
+            other => eprintln!("[init] Ignoring unknown argument: {other}"),
+        }
+    }
+    (manifest_path, no_mount)
+}
+
+fn main() {
+    println!("[init] Booting Rust RISC-V PID 1...");
+
+    // Step 1: Mount /proc, /sys, /dev, /tmp.
+    let (manifest_path, no_mount) = parse_args();
+    if !no_mount {
+        mount_virtual_filesystems();
+    }
+
+    // Step 2: Set up signalfd + epoll.
+    let sig_fd = setup_signalfd().expect("Fatal: could not create signalfd");
+    let poller = Poller::new().expect("Fatal: could not create poller");
+    unsafe {
+        poller
+            .add(&sig_fd, Event::readable(SIGNAL_KEY))
+            .expect("Fatal: failed to register signalfd with poller");
+    }
+
+    // Step 3: Load and spawn core services.
+    let mut supervisor = Supervisor::new(load_services(manifest_path.as_deref()));
+    supervisor.spawn_all();
+
+    // Step 4: Enter the main supervision loop.
+    let mut events = Events::new();
+    let mut running = true;
+
+    while running {
+        events.clear();
+        // Wait until a signal arrives, or until the next delayed
+        // restart is due — zero CPU usage while idle.
+        let timeout = supervisor
+            .next_deadline()
+            .map(|d| d.saturating_duration_since(Instant::now()));
+        if let Err(e) = poller.wait(&mut events, timeout) {
+            eprintln!("[init] Poller wait error: {e:?}");
+            continue;
+        }
+
+        for ev in events.iter() {
+            if ev.key == SIGNAL_KEY {
+                match read_signals(&sig_fd) {
+                    Ok(signos) => {
+                        for signo in signos {
+                            match signal_action(signo) {
+                                SignalAction::Reap => supervisor.reap_children(),
+                                SignalAction::Shutdown => {
+                                    println!("[init] Shutdown signal received...");
+                                    running = false;
+                                }
+                                SignalAction::Ignore => {}
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("[init] signalfd read error: {e:?}"),
+                }
+
+                // Re-arm notification on the poller (add() is oneshot).
+                let _ = poller.modify(&sig_fd, Event::readable(SIGNAL_KEY));
+            }
+        }
+
+        // Delayed restarts whose deadline passed — including wakeups
+        // where only the timeout expired.
+        supervisor.restart_due();
+    }
+
+    // Step 5: Clean shutdown.
+    println!("[init] Terminating services...");
+    supervisor.shutdown();
+
+    // The spec powers off unconditionally. This binary only does so
+    // when it really is PID 1, so a smoke test on a dev host can
+    // never reboot the machine by accident.
+    if std::process::id() == 1 {
+        println!("[init] Powering off system.");
+        let _ = reboot(RebootCommand::PowerOff);
+    } else {
+        eprintln!(
+            "[init] Not PID 1 (pid {}), skipping reboot.",
+            std::process::id()
+        );
+    }
+}

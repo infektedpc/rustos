@@ -1,0 +1,27 @@
+[package]
+name = "rustos-coreutils"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS userspace coreutils: ls, cat, uname, clear over rustos-libc syscalls, for the rustos-sh shell (Batch 14)."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_coreutils"
+path = "src/lib.rs"
+
+[dependencies]
+# The syscall layer: `Syscalls` over any `SyscallBackend` (the real
+# `syscall` instruction on the box, `MockBackend` in host tests).
+# No `global-allocator` feature here: this is a library, not a
+# program — the program that links it (rustos-sh) owns the one
+# `RustosAlloc` (see rustos-libc/src/heap.rs; a second allocator
+# was the Batch 9 exit(1) bug).
+rustos-libc = { path = "../rustos-libc" }
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+# Note: cargo test ignores `panic` for the test profile (it forces
+# unwinding so the harness can report failures), so the unit tests
+# still work despite panic = "abort" above.

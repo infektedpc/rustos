@@ -1,0 +1,30 @@
+[package]
+name = "rust-init"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS Linux PID 1 prototype: minimal capability-passing service supervisor for a Linux kernel (signalfd + epoll, TOML service manifests, restart policies)."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rust_init"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rust-init"
+path = "src/main.rs"
+
+[dependencies]
+polling = "3.7"
+rustix = { version = "0.38", features = ["fs", "mount", "process", "system"] }
+# rustix does not implement signalfd (it is `not_implemented!` in both
+# rustix 0.38 and 1.x), so the signalfd half of the spec's design uses
+# nix — the other crate in the spec's table ("rustix, nix").
+nix = { version = "0.31", features = ["signal"] }
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.9"
+
+[profile.release]
+opt-level = "z"     # Optimize for binary size
+lto = true          # Link-time optimization
+codegen-units = 1
+strip = true

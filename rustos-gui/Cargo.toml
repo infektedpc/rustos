@@ -1,0 +1,18 @@
+[package]
+name = "rustos-gui"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS userspace GUI plumbing (Desktop Phase 3): bitmap font rendering + basic 2D drawing into a Bgr surface buffer, no_std, core-only."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_gui"
+path = "src/lib.rs"
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+# Note: cargo test ignores `panic` for the test profile (it forces
+# unwinding so the harness can report failures), so the unit tests
+# still work despite panic = "abort" above.

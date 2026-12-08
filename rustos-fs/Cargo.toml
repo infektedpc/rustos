@@ -1,0 +1,23 @@
+[package]
+name = "rustos-fs"
+version = "0.1.0"
+edition = "2021"
+description = "rustfs: a simple on-disk filesystem for a Rust OS, plus the rustos-mkfs CLI"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_fs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rustos-mkfs"
+path = "src/bin/rustos-mkfs.rs"
+
+[features]
+# Build the library for a `no_std` target (core + alloc): the std-only
+# parts of src/lib.rs (`std::fs`, `std::io`, the `std::error::Error`
+# impl, `load_from_file`/`save_to_file`) are gated off, and
+# `Filesystem` itself — create / write / mkdir / read / list — works
+# in the kernel (Batch 14). The `rustos-mkfs` binary stays host-only
+# and is not built with this feature on.
+no_std = []

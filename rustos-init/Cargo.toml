@@ -1,0 +1,36 @@
+[package]
+name = "rustos-init"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS userspace init / service manager: spawns the shell and hello at boot, supervises them via kernel exit notifications, restarts on fault or non-zero exit."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rustos_init"
+path = "src/lib.rs"
+
+# The freestanding binary: its own `_start`, no test harness (it has
+# no OS to run tests under — `cargo test` runs the library tests).
+[[bin]]
+name = "init"
+path = "src/bin/init.rs"
+test = false
+
+[dependencies]
+# The `global-allocator` feature makes libc's ALLOCATOR this
+# program's global allocator (see rustos-libc/src/heap.rs): the
+# program must NOT declare its own — that was the Batch 9 exit(1)
+# bug (a second, never-initialised allocator).
+rustos-libc = { path = "../rustos-libc", features = ["global-allocator"] }
+# The IPC message length cap, for the receive buffer in `run`
+# (Batch 12): a buffer of exactly `MAX_MSG_LEN` always holds the
+# longest message the kernel can queue.
+rustos-ipc = { path = "../rustos-ipc" }
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
+# Note: cargo test ignores `panic` for the test profile (it forces
+# unwinding so the harness can report failures), so the unit tests
+# still work despite panic = "abort" above.
