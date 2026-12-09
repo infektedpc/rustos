@@ -89,8 +89,8 @@ fn evdev_for(c: char) -> Option<u16> {
 }
 
 /// Type a string (lowercase letters, digits, space;
-/// uppercase letters via Shift), then Enter.
-fn type_line(writer: &OwnedFd, s: &str) {
+/// uppercase letters via Shift), with no Enter at the end.
+fn type_str(writer: &OwnedFd, s: &str) {
     for c in s.chars() {
         if c.is_ascii_uppercase() {
             rustix::io::write(writer, &key_bytes(42, 1)).unwrap(); // LShift
@@ -100,6 +100,12 @@ fn type_line(writer: &OwnedFd, s: &str) {
             key(writer, evdev_for(c).unwrap());
         }
     }
+}
+
+/// Type a string (lowercase letters, digits, space;
+/// uppercase letters via Shift), then Enter.
+fn type_line(writer: &OwnedFd, s: &str) {
+    type_str(writer, s);
     key(writer, 28); // Enter
 }
 
@@ -153,6 +159,12 @@ const THUMB: [u8; 4] = [0x3E, 0x88, 0xFF, 0xFF];
 fn thumb_at_top(px: &[u8]) -> bool {
     px_at(px, 1024, 830, 184) == THUMB && px_at(px, 1024, 830, 583) == TRACK
 }
+
+/// Search highlight colors in the compositor's frame (RGBA):
+/// the current match is Pluto accent blue, other matches ext
+/// purple.
+const CURRENT_BLUE: [u8; 4] = [0x3E, 0x88, 0xFF, 0xFF];
+const OTHER_PURPLE: [u8; 4] = [0xCF, 0x7D, 0xFF, 0xFF];
 
 /// The scrollbar thumb is at the bottom of the bar (the view
 /// is live).
@@ -638,6 +650,205 @@ fn terminal_scrollback_wheel_scrolls() {
             .unwrap_or(false)
     });
     assert!(back, "wheel down did not return to the live bottom");
+
+    ctrl_c(&input_writer);
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, TerminalEvent::ChildExited)
+    })
+    .expect("terminal never reported the child exiting");
+    let done = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("terminal thread never returned");
+    assert!(done.is_ok(), "terminal run failed: {done:?}");
+    let _ = std::fs::remove_file(&wl_socket);
+}
+
+#[test]
+fn terminal_scrollback_search_finds_steps_and_cancels() {
+    let _guard = lock();
+    let tag = "search";
+    let wl_socket = format!("/tmp/rust-terminal-it-wl-{tag}-{}.sock", std::process::id());
+    let (mut comp, input_writer) = make_compositor(&wl_socket);
+    // 60 lines on a 28-row screen: 33 lines of scrollback,
+    // the live screen holds lines 34..60 plus a blank row.
+    let (ev_rx, done_rx) = start_terminal(
+        &wl_socket,
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            "for i in $(seq 1 60); do echo \"LINE$i\"; done; sleep 30".to_string(),
+        ],
+    );
+
+    let shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 192, 184) == WHITE)
+            .unwrap_or(false)
+    });
+    assert!(shown, "terminal window never appeared in the frame");
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, TerminalEvent::Entered)
+    })
+    .expect("terminal never got keyboard enter");
+    let has_scrollback = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 830, 184) == TRACK)
+            .unwrap_or(false)
+    });
+    assert!(has_scrollback, "scrollback never appeared");
+
+    // `/` opens the search: the prompt row (row 27) shows
+    // '/', and the live cursor is hidden — cell (0,27)'s
+    // glyph-col-0 pixel is dark (a shown cursor would make
+    // the whole cell white).
+    key(&input_writer, 53); // '/'
+    let prompt = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 192, 562) == DARK)
+            .unwrap_or(false)
+    });
+    assert!(
+        prompt,
+        "search prompt did not appear (or the cursor stayed visible)"
+    );
+
+    // Type "line5" (case-insensitive: the lines are LINE5,
+    // LINE50..59): 11 matches. The search starts from the
+    // live view top (LINE34), so the first match at or after
+    // it is LINE50 — the 2nd match — and the view jumps to
+    // it: LINE50 lands on view row 16, LINE51 on row 17.
+    type_str(&input_writer, "line5");
+    let found = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| {
+                // Current match (row 16) is blue, the next
+                // match (row 17) purple; the 'L' glyph's col
+                // 1 is a gap pixel in both cells.
+                px_at(&px, 1024, 194, 408) == CURRENT_BLUE
+                    && px_at(&px, 1024, 194, 422) == OTHER_PURPLE
+                    // Status "2 of 11": '2' at prompt cell 8
+                    // (glyph row 0 col 1 set), the second '1'
+                    // at cell 13 (glyph row 0 col 2 set).
+                    && px_at(&px, 1024, 290, 562) == WHITE
+                    && px_at(&px, 1024, 352, 562) == WHITE
+            })
+            .unwrap_or(false)
+    });
+    assert!(
+        found,
+        "\"line5\" search did not land on LINE50 (blue) / LINE51 (purple) with status 2 of 11"
+    );
+
+    // Enter steps to the next match, LINE51: the blue moves
+    // down one row and the status becomes "3 of 11" ('3'
+    // glyph row 0 col 0 set at prompt cell 8).
+    key(&input_writer, 28); // Enter
+    let stepped = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| {
+                px_at(&px, 1024, 194, 408) == OTHER_PURPLE
+                    && px_at(&px, 1024, 194, 422) == CURRENT_BLUE
+                    && px_at(&px, 1024, 288, 562) == WHITE
+            })
+            .unwrap_or(false)
+    });
+    assert!(stepped, "Enter did not step the search to LINE51");
+
+    // Esc cancels the search and returns to the live bottom:
+    // the thumb is at the bottom, the prompt is gone (the
+    // status '2' pixel at prompt cell 8 is dark again), and
+    // the live cursor is back (cell (0,27) is white).
+    key(&input_writer, 1); // Esc
+    let cancelled = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| {
+                thumb_at_bottom(&px)
+                    && px_at(&px, 1024, 290, 562) == DARK
+                    && px_at(&px, 1024, 192, 562) == WHITE
+            })
+            .unwrap_or(false)
+    });
+    assert!(
+        cancelled,
+        "Esc did not cancel the search back to the live bottom"
+    );
+
+    ctrl_c(&input_writer);
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, TerminalEvent::ChildExited)
+    })
+    .expect("terminal never reported the child exiting");
+    let done = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("terminal thread never returned");
+    assert!(done.is_ok(), "terminal run failed: {done:?}");
+    let _ = std::fs::remove_file(&wl_socket);
+}
+
+#[test]
+fn terminal_scrollback_search_no_match() {
+    let _guard = lock();
+    let tag = "nomatch";
+    let wl_socket = format!("/tmp/rust-terminal-it-wl-{tag}-{}.sock", std::process::id());
+    let (mut comp, input_writer) = make_compositor(&wl_socket);
+    let (ev_rx, done_rx) = start_terminal(
+        &wl_socket,
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            "for i in $(seq 1 60); do echo \"LINE$i\"; done; sleep 30".to_string(),
+        ],
+    );
+
+    let shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 192, 184) == WHITE)
+            .unwrap_or(false)
+    });
+    assert!(shown, "terminal window never appeared in the frame");
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, TerminalEvent::Entered)
+    })
+    .expect("terminal never got keyboard enter");
+    let has_scrollback = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 830, 184) == TRACK)
+            .unwrap_or(false)
+    });
+    assert!(has_scrollback, "scrollback never appeared");
+
+    // `/zzz`: no line contains it. The prompt shows
+    // "/zzz  no match" — 'n' at prompt cell 6, glyph row 0
+    // col 0 set — and the view stays at the live bottom
+    // (the thumb never leaves the bottom of the bar).
+    key(&input_writer, 53); // '/'
+    type_str(&input_writer, "zzz");
+    let no_match = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 264, 562) == WHITE && thumb_at_bottom(&px))
+            .unwrap_or(false)
+    });
+    assert!(
+        no_match,
+        "\"zzz\" search did not show \"no match\" at the live bottom"
+    );
+
+    // Enter with no matches does nothing (the view stays
+    // live), and Esc cancels back to the plain live bottom
+    // (the 'n' pixel goes dark with the prompt).
+    key(&input_writer, 28); // Enter
+    step_for(&mut comp, Duration::from_millis(300));
+    let still_live = last_frame_pixels(&comp)
+        .map(|px| thumb_at_bottom(&px))
+        .unwrap_or(false);
+    assert!(still_live, "Enter with no matches moved the view");
+    key(&input_writer, 1); // Esc
+    let cancelled = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 264, 562) == DARK)
+            .unwrap_or(false)
+    });
+    assert!(cancelled, "Esc did not clear the \"no match\" prompt");
 
     ctrl_c(&input_writer);
     wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {

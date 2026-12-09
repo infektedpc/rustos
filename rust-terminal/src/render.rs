@@ -6,6 +6,14 @@
 //! mode the cursor is hidden and a scrollbar is drawn at the
 //! window's right edge.
 //!
+//! While a search is open ([`render_search`] with a
+//! [`crate::search::Search`]), the matches are highlighted in
+//! the view — the current match in Pluto accent blue, the
+//! others in ext purple — and the last grid row becomes the
+//! search prompt (`/query  N of M`), drawn with the same 5x7
+//! font. The live cursor is hidden while searching: the prompt
+//! (with its own block cursor after the query) is the focus.
+//!
 //! One cell is a 5x7 glyph at scale 2: 12 px wide (5*2 glyph +
 //! 2 px spacing) by 14 px tall. The window size decides the
 //! grid: `cols = width / 12`, `rows = height / 14` (floored, at
@@ -18,7 +26,8 @@
 
 use rust_shell::font::{glyph, CHAR_HEIGHT, CHAR_WIDTH};
 
-use crate::term::{Cell, Color, Terminal, DEFAULT_BG};
+use crate::search::Search;
+use crate::term::{Cell, Color, Terminal, DEFAULT_BG, DEFAULT_FG};
 
 /// Pixel scale of one glyph (2: a 5x7 glyph becomes 10x14, plus
 /// spacing).
@@ -47,6 +56,13 @@ pub const SCROLLBAR_THUMB: Color = [0x3E, 0x88, 0xFF, 0xFF];
 /// Minimum thumb height, in px, so the thumb stays visible
 /// when the scrollback is long.
 pub const SCROLLBAR_MIN_THUMB: i32 = 8;
+
+/// The current search match's background (Pluto accent blue
+/// `#3E88FF` — the same blue as the scrollbar thumb).
+pub const SEARCH_CURRENT: Color = [0x3E, 0x88, 0xFF, 0xFF];
+/// Any other search match's background (Pluto ext purple
+/// `#CF7DFF` — distinct from the current match at a glance).
+pub const SEARCH_OTHER: Color = [0xCF, 0x7D, 0xFF, 0xFF];
 
 /// The scrollbar thumb's (top, height) in px within a
 /// `height`-tall window: the view shows `rows` of
@@ -91,8 +107,22 @@ pub fn rows_for(height: i32) -> usize {
 /// the default background. In scrollback mode the cursor is
 /// not drawn — the live cursor is not in the view — and a
 /// scrollbar is drawn at the right edge whenever the ring
-/// holds any lines.
+/// holds any lines. No search: no highlights, no prompt row.
 pub fn render(term: &Terminal, width: i32, height: i32) -> Vec<u8> {
+    render_search(term, None, width, height)
+}
+
+/// Render the terminal's current view, with an open search
+/// highlighted and its prompt on the last grid row. `search`
+/// is `None` outside a search (same as [`render`]).
+///
+/// The highlights come from the search's matches in the
+/// current document — they track the ring contents exactly,
+/// because the client refreshes them on every pty drain. The
+/// prompt row replaces the last view row while searching: a
+/// match on the very last document line sits under it (see
+/// [`crate::term::Terminal::show_line`]).
+pub fn render_search(term: &Terminal, search: Option<&Search>, width: i32, height: i32) -> Vec<u8> {
     let mut px = vec![0u8; (width * height * 4).max(0) as usize];
     let mut canvas = Canvas {
         px: &mut px,
@@ -100,14 +130,27 @@ pub fn render(term: &Terminal, width: i32, height: i32) -> Vec<u8> {
         height,
     };
     canvas.fill_rect(0, 0, width, height, DEFAULT_BG);
+    let prompt_row = search.map(|_| term.rows - 1);
     for y in 0..term.rows {
+        if Some(y) == prompt_row {
+            continue;
+        }
         for x in 0..term.cols {
             let Some(cell) = term.view_cell(x, y) else {
                 continue;
             };
-            let is_cursor = !term.in_scrollback() && x == term.cursor_x && y == term.cursor_y;
-            canvas.draw_cell(x, y, cell, is_cursor);
+            let highlight = search.and_then(|s| highlight_for_cell(s, term.view_top_line() + y, x));
+            // While searching the live cursor is hidden — the
+            // prompt is the focus.
+            let is_cursor = search.is_none()
+                && !term.in_scrollback()
+                && x == term.cursor_x
+                && y == term.cursor_y;
+            canvas.draw_cell(x, y, cell, is_cursor, highlight);
         }
+    }
+    if let Some(search) = search {
+        draw_prompt(&mut canvas, term, search);
     }
     if let Some((top, thumb_h)) =
         scrollbar_thumb(height, term.rows, term.scrollback_len(), term.view_offset())
@@ -122,6 +165,87 @@ pub fn render(term: &Terminal, width: i32, height: i32) -> Vec<u8> {
         );
     }
     px
+}
+
+/// The highlight color for the cell at column `x` of document
+/// line `line`, if it is inside a search match: the current
+/// match's blue, any other match's purple. `None` outside a
+/// match. Matches are in document order, so the spans on one
+/// line are found with two binary searches.
+fn highlight_for_cell(search: &Search, line: usize, x: usize) -> Option<Color> {
+    let matches = search.matches();
+    let lo = matches.partition_point(|m| m.line < line);
+    let hi = matches.partition_point(|m| m.line <= line);
+    for (i, m) in matches[lo..hi].iter().enumerate() {
+        if x >= m.start && x < m.end {
+            let is_current = search.current_index() == Some(lo + i);
+            return Some(if is_current {
+                SEARCH_CURRENT
+            } else {
+                SEARCH_OTHER
+            });
+        }
+    }
+    None
+}
+
+/// Draw the search prompt on the last grid row: `/` + the
+/// query + the status (`  N of M`, `  no match`, ...), with a
+/// block cursor after the query. A query longer than the row
+/// is truncated from the left (its tail is shown) so the
+/// status stays visible; with a one-column window the prompt
+/// is just `/`.
+fn draw_prompt(canvas: &mut Canvas<'_>, term: &Terminal, search: &Search) {
+    let cols = term.cols;
+    let y = term.rows - 1;
+    let status = search.status();
+    let suffix = if status.is_empty() {
+        String::new()
+    } else {
+        format!("  {status}")
+    };
+    let avail = cols.saturating_sub(1 + suffix.chars().count());
+    let query = search.query();
+    let shown: String = query
+        .chars()
+        .skip(query.chars().count().saturating_sub(avail))
+        .collect();
+    let mut text = String::with_capacity(1 + shown.chars().count() + suffix.chars().count());
+    text.push('/');
+    text.push_str(&shown);
+    text.push_str(&suffix);
+    for (x, c) in text.chars().enumerate() {
+        canvas.draw_cell(
+            x,
+            y,
+            Cell {
+                ch: c,
+                fg: DEFAULT_FG,
+                bg: DEFAULT_BG,
+            },
+            false,
+            None,
+        );
+    }
+    // Block cursor after the query text (the cell right after
+    // the shown query — the status, if any, starts two cells
+    // further right, and the cursor takes the first of those
+    // two spaces, so one blank cell stays between the cursor
+    // and the status).
+    let cursor_x = 1 + shown.chars().count();
+    if cursor_x < cols {
+        canvas.draw_cell(
+            cursor_x,
+            y,
+            Cell {
+                ch: ' ',
+                fg: DEFAULT_FG,
+                bg: DEFAULT_BG,
+            },
+            true,
+            None,
+        );
+    }
 }
 
 /// A pixel buffer plus its dimensions, so the drawing helpers
@@ -160,12 +284,23 @@ impl Canvas<'_> {
     /// background, then its glyph in its foreground color. The
     /// cursor cell is drawn inverted (foreground as background,
     /// glyph in the cell's background color) — a solid block
-    /// cursor.
-    fn draw_cell(&mut self, gx: usize, gy: usize, cell: Cell, is_cursor: bool) {
+    /// cursor. A search highlight overrides the cell's
+    /// background (never its glyph color), so the match reads
+    /// on the blue / purple ground.
+    fn draw_cell(
+        &mut self,
+        gx: usize,
+        gy: usize,
+        cell: Cell,
+        is_cursor: bool,
+        highlight: Option<Color>,
+    ) {
         let x = (gx as i32) * CELL_W;
         let y = (gy as i32) * CELL_H;
         let (bg, fg) = if is_cursor {
             (cell.fg, cell.bg)
+        } else if let Some(hl) = highlight {
+            (hl, cell.fg)
         } else {
             (cell.bg, cell.fg)
         };
@@ -288,6 +423,113 @@ mod tests {
         // pixel dark (glyph in the cell's background); as
         // rendered it is white (glyph in the foreground).
         assert_eq!(pixel_at(&px, 120, 0, 28), DEFAULT_FG);
+    }
+
+    #[test]
+    fn search_highlights_current_and_other_matches() {
+        // Five rows, four lines fed: nothing scrolls, so the
+        // view is the screen itself.
+        let mut term = Terminal::new(20, 5);
+        term.feed(b"apple pie\r\nbanana\r\napple tart\r\ncherry\r\n");
+        let mut search = Search::new(0);
+        let doc = term.document_text();
+        search.set_query("apple".to_string(), &doc);
+        assert_eq!(search.match_count(), 2);
+        assert_eq!(search.current_match().unwrap().line, 0);
+        let px = render_search(&term, Some(&search), 240, 70);
+        // Row 0 is the current match: cell (0,0) is 'a' —
+        // glyph row 0 is 01110, so the col-0 pixel is the cell
+        // background, here the current-match blue.
+        assert_eq!(pixel_at(&px, 240, 0, 0), SEARCH_CURRENT);
+        // Row 2 is the other match: the same pixel is purple.
+        assert_eq!(pixel_at(&px, 240, 0, 28), SEARCH_OTHER);
+        // Row 1 ("banana") has no match: 'B' glyph row 0 is
+        // 11110, so col 4 is a gap pixel — dark grey.
+        assert_eq!(pixel_at(&px, 240, 8, 14), DEFAULT_BG);
+        // Inside the match the glyph still draws in the cell's
+        // foreground: 'a' glyph col 1 row 0 is set, white.
+        assert_eq!(pixel_at(&px, 240, 2, 0), DEFAULT_FG);
+        // A cell past the match span keeps its own colors:
+        // cell (5,0) is the space after "apple", dark grey.
+        assert_eq!(pixel_at(&px, 240, 60, 0), DEFAULT_BG);
+    }
+
+    #[test]
+    fn search_prompt_row_shows_query_and_status() {
+        // Five rows, four lines fed: nothing scrolls.
+        let mut term = Terminal::new(20, 5);
+        term.feed(b"apple pie\r\nbanana\r\napple tart\r\ncherry\r\n");
+        let mut search = Search::new(0);
+        let doc = term.document_text();
+        search.set_query("apple".to_string(), &doc);
+        // The last row (row 4) is the prompt, not the screen's
+        // blank last row: '/' at cell (0,4) — glyph row 0 col
+        // 4 is set — and the status "1 of 2" starts at cell
+        // 8 ('1' glyph row 0 col 2 set).
+        let px = render_search(&term, Some(&search), 240, 70);
+        assert_eq!(pixel_at(&px, 240, 8, 56), DEFAULT_FG);
+        assert_eq!(pixel_at(&px, 240, 100, 56), DEFAULT_FG);
+        // The query text renders too: 'a' (folded to 'A') at
+        // cell (1,4), glyph row 0 col 1 set.
+        assert_eq!(pixel_at(&px, 240, 14, 56), DEFAULT_FG);
+        // The block cursor sits right after the query, at cell
+        // (6,4): the whole cell is the inverted foreground.
+        assert_eq!(pixel_at(&px, 240, 72, 56), DEFAULT_FG);
+        // Without a search the last row is blank (the cursor
+        // sits at (0,4), so the check pixel is in cell (1,4),
+        // not the cursor cell): 'cherry' is on row 3, 'c'
+        // glyph row 0 col 1 set at cell (0,3).
+        let px = render(&term, 240, 70);
+        assert_eq!(pixel_at(&px, 240, 2, 42), DEFAULT_FG);
+        assert_eq!(pixel_at(&px, 240, 14, 56), DEFAULT_BG);
+    }
+
+    #[test]
+    fn search_prompt_shows_no_match() {
+        let mut term = Terminal::new(20, 4);
+        term.feed(b"apple\r\n");
+        let mut search = Search::new(0);
+        let doc = term.document_text();
+        search.set_query("zzz".to_string(), &doc);
+        assert_eq!(search.status(), "no match");
+        // "/zzz  no match": the status starts at cell 6, 'n'
+        // glyph row 0 col 0 set.
+        let px = render_search(&term, Some(&search), 240, 56);
+        assert_eq!(pixel_at(&px, 240, 72, 42), DEFAULT_FG);
+    }
+
+    #[test]
+    fn search_prompt_truncates_a_long_query() {
+        // A 10-column window, a 6-character query: the prompt
+        // keeps the status visible by showing only the query's
+        // tail.
+        let mut term = Terminal::new(10, 2);
+        term.feed(b"abcdefghij\r\n");
+        let mut search = Search::new(0);
+        let doc = term.document_text();
+        search.set_query("abcdef".to_string(), &doc);
+        assert_eq!(search.status(), "1 of 1");
+        // "/" + "f" + "  1 of 1": the status '1' is at cell
+        // 4, glyph row 0 col 2 set; the query tail 'f' is at
+        // cell 1, glyph row 0 col 1 set.
+        let px = render_search(&term, Some(&search), 120, 28);
+        assert_eq!(pixel_at(&px, 120, 52, 14), DEFAULT_FG);
+        assert_eq!(pixel_at(&px, 120, 14, 14), DEFAULT_FG);
+    }
+
+    #[test]
+    fn search_hides_the_live_cursor() {
+        let mut term = Terminal::new(20, 4);
+        term.feed(b"A");
+        // Without a search the cursor cell (1,0) is inverted:
+        // its top-left pixel is the foreground.
+        let px = render(&term, 240, 56);
+        assert_eq!(pixel_at(&px, 240, 12, 0), DEFAULT_FG);
+        // With a search open the cursor is hidden: the cell
+        // is a blank cell on the dark background.
+        let search = Search::new(0);
+        let px = render_search(&term, Some(&search), 240, 56);
+        assert_eq!(pixel_at(&px, 240, 12, 0), DEFAULT_BG);
     }
 
     #[test]

@@ -11,7 +11,10 @@
 //! window): printable keys and control keys go to the pty master
 //! (see [`crate::keys`]), arrow keys send their escape
 //! sequences. Pty output is fed into the terminal model and
-//! redrawn.
+//! redrawn. `/` opens a scrollback search instead (see
+//! [`crate::search`]): while it is open, keys go to the query,
+//! Enter steps through the matches, and Esc cancels back to the
+//! live bottom.
 //!
 //! The event loop waits on both the Wayland socket and the pty
 //! master. When the child exits, the master hits EOF and the
@@ -43,9 +46,13 @@ use wayland_protocols::xdg::shell::client::{
     xdg_wm_base::XdgWmBase,
 };
 
-use crate::keys::{key_to_bytes, scroll_key, Modifiers, ScrollKey};
+use crate::keys::{
+    key_to_bytes, scroll_key, Modifiers, ScrollKey, KEY_BACKSPACE, KEY_ENTER, KEY_ESC,
+    KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_SLASH,
+};
 use crate::pty::Pty;
-use crate::render::{cols_for, render, rows_for};
+use crate::render::{cols_for, render_search, rows_for};
+use crate::search::Search;
 use crate::term::Terminal;
 
 /// The Wayland socket path when no flag overrides it — the same
@@ -128,6 +135,11 @@ pub struct TerminalState {
     quit: bool,
     mods: Modifiers,
     term: Terminal,
+    /// The open search, if the user is searching (`/`). While
+    /// it is `Some`, keys go to the query, not the pty (see the
+    /// keyboard handler); the renderer highlights its matches
+    /// and draws its prompt on the last grid row.
+    search: Option<Search>,
     pty: Pty,
     report: Option<Sender<TerminalEvent>>,
     window_size: (i32, i32),
@@ -161,6 +173,7 @@ impl TerminalState {
             quit: false,
             mods: Modifiers::default(),
             term,
+            search: None,
             pty,
             report,
             window_size,
@@ -219,6 +232,16 @@ impl TerminalState {
                 }
                 Ok(n) => {
                     self.term.feed(&buf[..n]);
+                    // While searching, new output recomputes
+                    // the matches against the live document —
+                    // the highlight always tracks the ring —
+                    // but the view is never moved here (the
+                    // viewer's offset logic already keeps it
+                    // on the same lines).
+                    if let Some(search) = &mut self.search {
+                        let lines = self.term.document_text();
+                        search.refresh(&lines);
+                    }
                     self.dirty = true;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -247,7 +270,7 @@ impl TerminalState {
             return;
         };
         let (width, height) = self.window_size;
-        let pixels = render(&self.term, width, height);
+        let pixels = render_search(&self.term, self.search.as_ref(), width, height);
         if self.buffer.is_none() || self.buffer_size != Some((width, height)) {
             // (Re)create the pool + buffer: the first frame, or
             // a resize. Dropping the old proxies destroys them
@@ -529,6 +552,111 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for TerminalState {
                 // A modifier press updates the tracked state
                 // and produces no bytes.
                 if state.mods.update(key, true) {
+                    return;
+                }
+                // Search mode: keys go to the query, not the
+                // pty. `/` opened it (below); while it is
+                // open:
+                // - Esc cancels the search and returns to the
+                //   live bottom. A second `/` is just a query
+                //   character — one cancel key, no second one
+                //   to remember.
+                // - Enter steps to the next match (downward,
+                //   wrapping) and jumps the view to it.
+                // - Backspace edits the query.
+                // - PageUp / PageDown (plain or shifted) scroll
+                //   the view one screenful and stay in search
+                //   — paging through matches is part of
+                //   searching, so the pty never sees them here.
+                // - A printable key appends to the query.
+                // - Anything else that would send bytes to the
+                //   pty (arrows, Tab, Ctrl combinations, ...)
+                //   exits the search AND scrollback first — the
+                //   viewer's exit rule — and the bytes still go
+                //   to the pty as usual.
+                // The wheel scrolls the view without exiting
+                // the search either (see `apply_wheel`).
+                if state.search.is_some() {
+                    if key == KEY_ESC {
+                        state.search = None;
+                        state.term.scroll_to_bottom();
+                        state.dirty = true;
+                        return;
+                    }
+                    if key == KEY_ENTER {
+                        if let Some(search) = &mut state.search {
+                            search.next();
+                            if let Some(m) = search.current_match() {
+                                state.term.show_line(m.line);
+                            }
+                        }
+                        state.dirty = true;
+                        return;
+                    }
+                    if key == KEY_BACKSPACE {
+                        let lines = state.term.document_text();
+                        if let Some(search) = &mut state.search {
+                            search.pop_char(&lines);
+                            if let Some(m) = search.current_match() {
+                                state.term.show_line(m.line);
+                            }
+                        }
+                        state.dirty = true;
+                        return;
+                    }
+                    if key == KEY_PAGE_UP || key == KEY_PAGE_DOWN {
+                        let rows = state.term.rows;
+                        if key == KEY_PAGE_UP {
+                            state.term.scroll_view_up(rows);
+                        } else {
+                            state.term.scroll_view_down(rows);
+                        }
+                        state.dirty = true;
+                        return;
+                    }
+                    if let Some(bytes) = key_to_bytes(key, &state.mods) {
+                        // A single printable character (possibly
+                        // multi-byte UTF-8) appends to the
+                        // query; a control byte is not a query
+                        // character and falls through to the
+                        // exit-and-send path below.
+                        if let Ok(s) = std::str::from_utf8(&bytes) {
+                            if let Some(c) = s
+                                .chars()
+                                .next()
+                                .filter(|c| s.chars().count() == 1 && !c.is_control())
+                            {
+                                let lines = state.term.document_text();
+                                if let Some(search) = &mut state.search {
+                                    search.push_char(c, &lines);
+                                    if let Some(m) = search.current_match() {
+                                        state.term.show_line(m.line);
+                                    }
+                                }
+                                state.dirty = true;
+                                return;
+                            }
+                        }
+                        // Not a query character: exit the search
+                        // and scrollback, then send the bytes.
+                        state.search = None;
+                        state.term.scroll_to_bottom();
+                        if let Err(e) = state.pty.write(&bytes) {
+                            eprintln!("[terminal] cannot write pty: {e}");
+                        }
+                        return;
+                    }
+                    // Modifier-only / unknown keys in search
+                    // mode: nothing.
+                    return;
+                }
+                // `/` (no modifiers) opens a search from the
+                // current view position; the query starts
+                // empty and nothing goes to the pty.
+                if key == KEY_SLASH && !state.mods.shift && !state.mods.ctrl && !state.mods.alt {
+                    let anchor = state.term.view_top_line();
+                    state.search = Some(Search::new(anchor));
+                    state.dirty = true;
                     return;
                 }
                 // Shift+PageUp / Shift+PageDown scroll the

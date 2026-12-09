@@ -265,6 +265,50 @@ impl Terminal {
             .collect()
     }
 
+    /// The whole document: the scrollback ring (oldest
+    /// first) followed by the live screen rows, as text.
+    /// Full-width lines (trailing blanks kept), so a search
+    /// match's column is the cell column it appears in.
+    pub fn document_text(&self) -> Vec<String> {
+        let mut doc = Vec::with_capacity(self.scrollback.len() + self.rows);
+        for row in &self.scrollback {
+            doc.push(row.iter().map(|c| c.ch).collect());
+        }
+        for row in &self.screen {
+            doc.push(row.iter().map(|c| c.ch).collect());
+        }
+        doc
+    }
+
+    /// How many lines the document holds (scrollback + screen).
+    pub fn total_lines(&self) -> usize {
+        self.scrollback.len() + self.rows
+    }
+
+    /// The document line shown at the top of the current view
+    /// (0 = the oldest scrollback line). The search anchor:
+    /// a search opened from this view starts here.
+    pub fn view_top_line(&self) -> usize {
+        self.total_lines() - self.rows - self.view_offset
+    }
+
+    /// Jump the view so document line `line` is visible,
+    /// centered when there is room (clamped to the oldest
+    /// lines and the live bottom). One honest corner: a match
+    /// on the very last document line lands on the last view
+    /// row, which is the search prompt while searching — the
+    /// prompt covers it, and the status line still says which
+    /// match it is; Enter steps on to the next match, and Esc
+    /// returns to the live bottom where the line is visible.
+    pub fn show_line(&mut self, line: usize) {
+        let total = self.total_lines();
+        let line = line.min(total.saturating_sub(1));
+        let start = line
+            .saturating_sub(self.rows / 2)
+            .min(total.saturating_sub(self.rows));
+        self.view_offset = total - self.rows - start;
+    }
+
     /// Resize the grid to `cols` x `rows` (at least 1x1).
     /// Content is kept where it fits: rows and columns past the
     /// new size are dropped, new cells are blank. The cursor is
@@ -845,5 +889,49 @@ mod tests {
         assert!(t.view_row(3).is_none());
         assert_eq!(t.view_cell(0, 0).unwrap().ch, 'L');
         assert!(t.view_cell(99, 0).is_none());
+    }
+
+    #[test]
+    fn document_text_covers_scrollback_and_screen() {
+        let mut t = ten_lines();
+        // Scrollback holds L01..L08, the screen L09, L10 and
+        // a blank row: 11 document lines, full width.
+        let doc = t.document_text();
+        assert_eq!(doc.len(), 11);
+        assert_eq!(doc[0].trim_end(), "L01");
+        assert_eq!(doc[7].trim_end(), "L08");
+        assert_eq!(doc[8].trim_end(), "L09");
+        assert_eq!(doc[9].trim_end(), "L10");
+        assert_eq!(doc[10].trim_end(), "");
+        assert_eq!(t.total_lines(), 11);
+        // Live: the view starts at document line 8 (L09).
+        assert_eq!(t.view_top_line(), 8);
+        // Two lines up: the view starts at line 6 (L07).
+        t.scroll_view_up(2);
+        assert_eq!(t.view_top_line(), 6);
+        // A full-width line keeps its trailing blanks, so a
+        // match column is a cell column.
+        assert_eq!(doc[0].len(), 10);
+    }
+
+    #[test]
+    fn show_line_centers_and_clamps() {
+        let mut t = ten_lines();
+        // Line 0 (L01): the view starts at the oldest lines.
+        t.show_line(0);
+        assert_eq!(t.view_top_line(), 0);
+        assert_eq!(t.view_text(), vec!["L01", "L02", "L03"]);
+        // Line 5 (L06): centered, one line above and below.
+        t.show_line(5);
+        assert_eq!(t.view_top_line(), 4);
+        assert_eq!(t.view_text(), vec!["L05", "L06", "L07"]);
+        // Line 10 (the blank last line): clamped to the live
+        // bottom — the view is L09, L10, blank.
+        t.show_line(10);
+        assert_eq!(t.view_top_line(), 8);
+        assert_eq!(t.view_offset(), 0);
+        // Past the end clamps to the last line.
+        t.show_line(999);
+        assert_eq!(t.view_top_line(), 8);
     }
 }

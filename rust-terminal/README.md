@@ -80,7 +80,51 @@ view can move through it:
   for the default 640 px window it covers no glyph at all.
 
 Plain PageUp / PageDown (no Shift) send `ESC[5~` /
-`ESC[6~` to the pty, so programs like `less` keep working.
+`ESC[6~` to the pty, so programs like `less` keep working —
+except while a search is open, where they scroll the view
+instead (see Search below).
+
+## Search
+
+`/` opens a search over the whole scrollback ring plus the
+live screen, from the current view position downward toward
+newer output:
+
+- While searching, typed characters go to the query, not
+  the pty; **Backspace** edits the query, **Enter** steps to
+  the next match, **Esc** cancels the search and returns to
+  the live bottom. A second `/` is just a query character —
+  Esc is the one cancel key.
+- Matches are case-insensitive substring matches (the font
+  folds lowercase to uppercase on render anyway, so a
+  case-sensitive search would be unfindable for lowercase
+  text); matches within one line never overlap.
+- The **current match** is highlighted in Pluto accent blue
+  `#3E88FF`, **other matches** in ext purple `#CF7DFF` — the
+  highlight comes from the live ring contents, recomputed on
+  every pty drain, so it never goes stale while output
+  appends. The view jumps to each match (centered when
+  there is room) and stays on it while new output appends,
+  the same as the scrollback viewer.
+- The **prompt** is drawn on the last grid row:
+  `/query  N of M`, `N of M (wrapped)` when Enter wrapped
+  around the end of the ring, `no match` when nothing
+  matches. A query longer than the row is truncated from the
+  left (its tail is shown) so the status stays visible. The
+  live cursor is hidden while searching; the prompt has its
+  own block cursor after the query.
+- **PageUp / PageDown** (plain or shifted) scroll the view
+  one screenful and stay in the search; the **mouse wheel**
+  scrolls the view without exiting the search either. Any
+  other key that would send bytes to the pty (arrows, Tab,
+  Ctrl combinations, ...) exits the search AND scrollback
+  first — the viewer's exit rule — and the bytes still go to
+  the pty as usual.
+- One honest corner: a match on the very last line of the
+  document lands on the prompt row, so the prompt covers it
+  (the status line still says which match it is). Enter
+  steps on to the next match, and Esc returns to the live
+  bottom where the line is visible.
 
 ## Keys
 
@@ -92,8 +136,12 @@ Plain PageUp / PageDown (no Shift) send `ESC[5~` /
 | Backspace | `0x7F` |
 | Escape | `0x1B` |
 | Up / Down / Right / Left | `ESC[A` / `ESC[B` / `ESC[C` / `ESC[D` |
-| PageUp / PageDown | `ESC[5~` / `ESC[6~` |
+| PageUp / PageDown | `ESC[5~` / `ESC[6~` (in search mode: scroll the view, stay in search) |
 | Shift+PageUp / Shift+PageDown | Scroll the view through the scrollback (never sent to the pty) |
+| `/` | Open scrollback search (nothing sent to the pty) |
+| In search mode: typing / Backspace | Edit the query (nothing sent to the pty) |
+| In search mode: Enter | Step to the next match (wraps at the end of the ring) |
+| In search mode: Esc | Cancel the search, back to the live bottom |
 | Ctrl + letter | The control code (`Ctrl-C` → `0x03`, `Ctrl-D` → `0x04`, ...) |
 | Ctrl + `[` / `\` / `]` | `0x1B` / `0x1C` / `0x1D` |
 | Ctrl + anything else | Nothing |
@@ -169,6 +217,6 @@ recreates them at the new size.
 
 ## What is NOT in this slice
 
-Tabs, split panes, font selection, scrollback search,
-clipboard, mouse selection, Alt combinations,
-xkbcommon layouts, or a blinking cursor.
+Tabs, split panes, font selection, clipboard, mouse
+selection, Alt combinations, xkbcommon layouts, or a
+blinking cursor.

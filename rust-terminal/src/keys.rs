@@ -42,6 +42,7 @@ pub const KEY_DOWN: u32 = 116; // evdev 108
 pub const KEY_LEFT: u32 = 113; // evdev 105
 pub const KEY_RIGHT: u32 = 114; // evdev 106
 pub const KEY_SPACE: u32 = 65; // evdev 57
+pub const KEY_SLASH: u32 = 61; // evdev 53
 pub const KEY_PAGE_UP: u32 = 112; // evdev 104
 pub const KEY_PAGE_DOWN: u32 = 117; // evdev 105
 
@@ -236,6 +237,7 @@ mod tests {
         assert_eq!(key_to_bytes(10, &m), Some(b"1".to_vec()));
         assert_eq!(key_to_bytes(10, &shift), Some(b"!".to_vec()));
         assert_eq!(key_to_bytes(20, &shift), Some(b"_".to_vec()));
+        assert_eq!(key_to_bytes(61, &m), Some(b"/".to_vec()));
         assert_eq!(key_to_bytes(61, &shift), Some(b"?".to_vec()));
         assert_eq!(key_to_bytes(65, &m), Some(b" ".to_vec()));
     }

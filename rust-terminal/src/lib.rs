@@ -12,6 +12,7 @@ pub mod client;
 pub mod keys;
 pub mod pty;
 pub mod render;
+pub mod search;
 pub mod term;
 
 pub use client::{run, TerminalEvent, TerminalOptions};
