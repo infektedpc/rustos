@@ -1,6 +1,10 @@
-//! Render the terminal's visible screen into an ARGB8888 pixel
+//! Render the terminal's current view into an ARGB8888 pixel
 //! buffer (bytes per pixel `[B, G, R, A]` in memory — the layout
-//! the compositor's `read_pixels` expects).
+//! the compositor's `read_pixels` expects). The view is the live
+//! screen, or the scrollback lines the user scrolled up to (see
+//! [`crate::term::Terminal::scroll_view_up`]); in scrollback
+//! mode the cursor is hidden and a scrollbar is drawn at the
+//! window's right edge.
 //!
 //! One cell is a 5x7 glyph at scale 2: 12 px wide (5*2 glyph +
 //! 2 px spacing) by 14 px tall. The window size decides the
@@ -25,6 +29,52 @@ pub const CELL_W: i32 = CHAR_WIDTH * SCALE; // 12
 /// Pixel height of one cell (glyph height, scaled).
 pub const CELL_H: i32 = CHAR_HEIGHT * SCALE; // 14
 
+/// Width of the scrollbar strip at the window's right edge, in
+/// px. It sits over the last column's 2 px spacing plus the
+/// window's right slack (the grid is `cols * 12` px wide, the
+/// window is usually a few px wider) — a glyph's pixels end 2
+/// px before its cell does, so for the default 640 px window
+/// the bar covers no glyph at all; for a width whose remainder
+/// mod 12 is 0 or 1 it can nick the last column's rightmost
+/// glyph pixels by at most 2 px, which is the accepted cost of
+/// not shrinking the text grid for the bar.
+pub const SCROLLBAR_W: i32 = 4;
+/// The scrollbar track color (a touch darker than the
+/// background).
+pub const SCROLLBAR_TRACK: Color = [0x1E, 0x1E, 0x1E, 0xFF];
+/// The scrollbar thumb color (Pluto accent blue `#3E88FF`).
+pub const SCROLLBAR_THUMB: Color = [0x3E, 0x88, 0xFF, 0xFF];
+/// Minimum thumb height, in px, so the thumb stays visible
+/// when the scrollback is long.
+pub const SCROLLBAR_MIN_THUMB: i32 = 8;
+
+/// The scrollbar thumb's (top, height) in px within a
+/// `height`-tall window: the view shows `rows` of
+/// `scrollback_len + rows` total lines, `view_offset` lines
+/// above the live bottom. `None` when there is no scrollback
+/// (no scrollbar is drawn — there is nothing to scroll).
+/// The thumb is at the top when the view is at the oldest
+/// lines, at the bottom when the view is live; its height is
+/// proportional to `rows / total`, floored at
+/// [`SCROLLBAR_MIN_THUMB`].
+pub fn scrollbar_thumb(
+    height: i32,
+    rows: usize,
+    scrollback_len: usize,
+    view_offset: usize,
+) -> Option<(i32, i32)> {
+    if scrollback_len == 0 || height <= 0 {
+        return None;
+    }
+    let total = scrollback_len + rows;
+    let thumb_h = ((height * rows as i32) / total as i32)
+        .max(SCROLLBAR_MIN_THUMB)
+        .min(height);
+    let offset = view_offset.min(scrollback_len);
+    let top = (height - thumb_h) * (scrollback_len - offset) as i32 / scrollback_len as i32;
+    Some((top, thumb_h))
+}
+
 /// Columns that fit in a window `width` px wide (at least 1).
 pub fn cols_for(width: i32) -> usize {
     ((width / CELL_W).max(1)) as usize
@@ -35,10 +85,13 @@ pub fn rows_for(height: i32) -> usize {
     ((height / CELL_H).max(1)) as usize
 }
 
-/// Render the terminal's visible screen into a
+/// Render the terminal's current view into a
 /// `width * height * 4` byte buffer. Cells past the grid (when
 /// the window is not an exact multiple of the cell size) stay
-/// the default background.
+/// the default background. In scrollback mode the cursor is
+/// not drawn — the live cursor is not in the view — and a
+/// scrollbar is drawn at the right edge whenever the ring
+/// holds any lines.
 pub fn render(term: &Terminal, width: i32, height: i32) -> Vec<u8> {
     let mut px = vec![0u8; (width * height * 4).max(0) as usize];
     let mut canvas = Canvas {
@@ -49,12 +102,24 @@ pub fn render(term: &Terminal, width: i32, height: i32) -> Vec<u8> {
     canvas.fill_rect(0, 0, width, height, DEFAULT_BG);
     for y in 0..term.rows {
         for x in 0..term.cols {
-            let Some(cell) = term.cell(x, y) else {
+            let Some(cell) = term.view_cell(x, y) else {
                 continue;
             };
-            let is_cursor = x == term.cursor_x && y == term.cursor_y;
+            let is_cursor = !term.in_scrollback() && x == term.cursor_x && y == term.cursor_y;
             canvas.draw_cell(x, y, cell, is_cursor);
         }
+    }
+    if let Some((top, thumb_h)) =
+        scrollbar_thumb(height, term.rows, term.scrollback_len(), term.view_offset())
+    {
+        canvas.fill_rect(width - SCROLLBAR_W, 0, SCROLLBAR_W, height, SCROLLBAR_TRACK);
+        canvas.fill_rect(
+            width - SCROLLBAR_W,
+            top,
+            SCROLLBAR_W,
+            thumb_h,
+            SCROLLBAR_THUMB,
+        );
     }
     px
 }
@@ -180,5 +245,68 @@ mod tests {
         // The cursor is home (0,0): its cell is inverted, so
         // its top-left pixel is the foreground.
         assert_eq!(pixel_at(&px, 640, 0, 0), DEFAULT_FG);
+    }
+
+    #[test]
+    fn scrollbar_thumb_geometry() {
+        // No scrollback: no scrollbar at all.
+        assert_eq!(scrollbar_thumb(400, 28, 0, 0), None);
+        assert_eq!(scrollbar_thumb(0, 28, 10, 0), None);
+        // 33 lines of scrollback, 28 rows, 400 px tall: the
+        // thumb is 400*28/61 = 183 px.
+        assert_eq!(scrollbar_thumb(400, 28, 33, 0), Some((217, 183)));
+        // At the oldest lines the thumb is at the top.
+        assert_eq!(scrollbar_thumb(400, 28, 33, 33), Some((0, 183)));
+        // Halfway up it is (nearly) halfway down the track.
+        assert_eq!(scrollbar_thumb(400, 28, 33, 16), Some((111, 183)));
+        // A very long scrollback floors the thumb at the
+        // minimum height instead of vanishing.
+        assert_eq!(scrollbar_thumb(400, 28, 10000, 0), Some((392, 8)));
+        assert_eq!(scrollbar_thumb(400, 28, 10000, 10000), Some((0, 8)));
+    }
+
+    #[test]
+    fn scrollback_view_renders_older_lines_and_hides_the_cursor() {
+        // Six lines in a 3-row terminal: scrollback holds
+        // A, B, C, D; the screen holds E, F, blank; the live
+        // cursor is at (0,2).
+        let mut term = Terminal::new(10, 3);
+        term.feed(b"A\r\nB\r\nC\r\nD\r\nE\r\nF\r\n");
+        assert_eq!(term.scrollback_len(), 4);
+        // Two lines up: the view is C, D, E.
+        term.scroll_view_up(2);
+        assert_eq!(term.view_text(), vec!["C", "D", "E"]);
+        let px = render(&term, 120, 42);
+        // Row 0 is 'C': glyph row 0 is 01110, so the
+        // top-left pixel is the dark background. The live
+        // screen's row 0 is 'E' (row 0 11111), whose
+        // top-left pixel would be white.
+        assert_eq!(pixel_at(&px, 120, 0, 0), DEFAULT_BG);
+        // The cursor cell (0,2) shows 'E' in the view, and
+        // the cursor is NOT drawn inverted there: 'E' row 0
+        // col 0 is set, so a drawn cursor would make this
+        // pixel dark (glyph in the cell's background); as
+        // rendered it is white (glyph in the foreground).
+        assert_eq!(pixel_at(&px, 120, 0, 28), DEFAULT_FG);
+    }
+
+    #[test]
+    fn scrollbar_renders_in_the_frame() {
+        let mut term = Terminal::new(cols_for(640), rows_for(400));
+        for _ in 0..60 {
+            term.feed(b"X\r\n");
+        }
+        assert!(term.scrollback_len() > 0);
+        // Live bottom: the track is at the top of the bar,
+        // the thumb at the bottom.
+        let px = render(&term, 640, 400);
+        assert_eq!(pixel_at(&px, 640, 639, 0), SCROLLBAR_TRACK);
+        assert_eq!(pixel_at(&px, 640, 639, 399), SCROLLBAR_THUMB);
+        // Scrolled to the oldest lines: the thumb is at the
+        // top, the track at the bottom.
+        term.scroll_view_up(usize::MAX);
+        let px = render(&term, 640, 400);
+        assert_eq!(pixel_at(&px, 640, 639, 0), SCROLLBAR_THUMB);
+        assert_eq!(pixel_at(&px, 640, 639, 399), SCROLLBAR_TRACK);
     }
 }

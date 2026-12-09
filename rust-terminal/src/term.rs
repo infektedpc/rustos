@@ -5,9 +5,13 @@
 //!
 //! The grid is the visible screen (`rows` x `cols` cells). Lines
 //! scrolled off the top go into the scrollback ring (capped at
-//! [`SCROLLBACK_MAX`]; the oldest lines drop). The viewport is
-//! always the screen itself: scrollback is kept for later pieces
-//! (a viewer, search), not rendered here.
+//! [`SCROLLBACK_MAX`]; the oldest lines drop). The *view* is what
+//! the renderer draws: normally the screen itself, but the user
+//! can scroll the view up into the scrollback (see
+//! [`Terminal::scroll_view_up`]) — while the view is up, new
+//! output keeps appending to the ring and the screen, and the
+//! view stays on the same lines until the user returns to the
+//! live bottom.
 //!
 //! ANSI subset (anything else is consumed and ignored, never a
 //! crash — an unknown escape sequence is skipped, never
@@ -102,6 +106,11 @@ pub struct Terminal {
     /// Scrolled-off lines, oldest first, capped at
     /// [`SCROLLBACK_MAX`].
     scrollback: VecDeque<Vec<Cell>>,
+    /// Lines the current view is scrolled up from the live
+    /// bottom: 0 is the live screen, `scrollback.len()` is the
+    /// oldest lines. The view is `rows` lines ending that far
+    /// above the bottom of the combined scrollback + screen.
+    view_offset: usize,
     /// Cursor column / row (0-based, always inside the screen).
     pub cursor_x: usize,
     pub cursor_y: usize,
@@ -136,6 +145,7 @@ impl Terminal {
             rows,
             screen: vec![blank; rows],
             scrollback: VecDeque::new(),
+            view_offset: 0,
             cursor_x: 0,
             cursor_y: 0,
             fg: DEFAULT_FG,
@@ -181,6 +191,80 @@ impl Terminal {
             .collect()
     }
 
+    /// Lines the current view is scrolled up from the live
+    /// bottom: 0 is the live screen.
+    pub fn view_offset(&self) -> usize {
+        self.view_offset
+    }
+
+    /// True when the view is up in the scrollback (the live
+    /// screen is not what is shown).
+    pub fn in_scrollback(&self) -> bool {
+        self.view_offset > 0
+    }
+
+    /// Scroll the view up `lines` lines (toward older
+    /// output), clamped to the oldest line. The pty keeps
+    /// running and new output keeps appending — the view just
+    /// doesn't follow it.
+    pub fn scroll_view_up(&mut self, lines: usize) {
+        self.view_offset = self
+            .view_offset
+            .saturating_add(lines)
+            .min(self.scrollback.len());
+    }
+
+    /// Scroll the view down `lines` lines (toward the live
+    /// bottom), clamped there.
+    pub fn scroll_view_down(&mut self, lines: usize) {
+        self.view_offset = self.view_offset.saturating_sub(lines);
+    }
+
+    /// Back to the live bottom.
+    pub fn scroll_to_bottom(&mut self) {
+        self.view_offset = 0;
+    }
+
+    /// The cells of view row `y` (0 = top of the view), if
+    /// inside. In live mode this is the screen row; in
+    /// scrollback mode the view is `view_offset` lines above
+    /// the bottom of the combined scrollback + screen.
+    pub fn view_row(&self, y: usize) -> Option<&[Cell]> {
+        if y >= self.rows {
+            return None;
+        }
+        let total = self.scrollback.len() + self.rows;
+        let start = total - self.rows - self.view_offset;
+        let line = start + y;
+        if line < self.scrollback.len() {
+            Some(&self.scrollback[line])
+        } else {
+            self.screen
+                .get(line - self.scrollback.len())
+                .map(|r| &r[..])
+        }
+    }
+
+    /// The cell shown at (`x`, `y`) in the current view, if
+    /// inside. The renderer draws the view, not the screen.
+    pub fn view_cell(&self, x: usize, y: usize) -> Option<Cell> {
+        self.view_row(y).and_then(|row| row.get(x).copied())
+    }
+
+    /// The current view as text, one line per row (trailing
+    /// blanks trimmed). Test helper.
+    pub fn view_text(&self) -> Vec<String> {
+        (0..self.rows)
+            .map(|y| {
+                let s: String = self
+                    .view_row(y)
+                    .map(|row| row.iter().map(|c| c.ch).collect())
+                    .unwrap_or_default();
+                s.trim_end().to_string()
+            })
+            .collect()
+    }
+
     /// Resize the grid to `cols` x `rows` (at least 1x1).
     /// Content is kept where it fits: rows and columns past the
     /// new size are dropped, new cells are blank. The cursor is
@@ -202,6 +286,7 @@ impl Terminal {
         self.rows = rows;
         self.cursor_x = self.cursor_x.min(cols - 1);
         self.cursor_y = self.cursor_y.min(rows - 1);
+        self.view_offset = self.view_offset.min(self.scrollback.len());
         self.wrap_pending = false;
     }
 
@@ -378,12 +463,21 @@ impl Terminal {
 
     /// Scroll the screen up one line: the top line goes to the
     /// scrollback ring (capped), the bottom line is cleared.
+    /// When the view is up in the scrollback, it stays on the
+    /// same lines: a line moved into the ring above the view,
+    /// so the offset grows by one (clamped when the ring drops
+    /// its oldest line — that content is gone, so the view
+    /// moves down one line with it).
     fn scroll_up(&mut self) {
         let top = self.screen.remove(0);
         self.scrollback.push_back(top);
         while self.scrollback.len() > SCROLLBACK_MAX {
             self.scrollback.pop_front();
         }
+        if self.view_offset > 0 {
+            self.view_offset += 1;
+        }
+        self.view_offset = self.view_offset.min(self.scrollback.len());
         self.screen
             .push(vec![Cell::blank(self.fg, self.bg); self.cols]);
     }
@@ -460,7 +554,10 @@ impl Terminal {
             'J' => match nums.first().copied().unwrap_or(0) {
                 2 => self.clear_screen(),
                 3 => {
+                    // Scrollback cleared: there is nothing to
+                    // view above the live screen any more.
                     self.scrollback.clear();
+                    self.view_offset = 0;
                 }
                 0 => {
                     // Cursor to end of screen.
@@ -669,5 +766,84 @@ mod tests {
         let mut t = Terminal::new(10, 2);
         t.feed(b"a\xffb");
         assert_eq!(text(&t)[0], "ab");
+    }
+
+    /// Ten lines in a 3-row terminal: each line's trailing
+    /// newline scrolls once the screen is full, so the
+    /// scrollback holds lines 1..8 and the screen lines 9, 10
+    /// plus a blank row. The view starts live.
+    fn ten_lines() -> Terminal {
+        let mut t = Terminal::new(10, 3);
+        for i in 1..=10 {
+            t.feed(format!("L{i:02}\r\n").as_bytes());
+        }
+        t
+    }
+
+    #[test]
+    fn scrollback_view_shows_older_lines() {
+        let mut t = ten_lines();
+        assert_eq!(t.scrollback_len(), 8);
+        assert!(!t.in_scrollback());
+        // Live view is the screen.
+        assert_eq!(t.view_text(), vec!["L09", "L10", ""]);
+        // Up two lines: the view is lines 7, 8, 9.
+        t.scroll_view_up(2);
+        assert_eq!(t.view_offset(), 2);
+        assert!(t.in_scrollback());
+        assert_eq!(t.view_text(), vec!["L07", "L08", "L09"]);
+        // Down one: lines 8, 9, 10.
+        t.scroll_view_down(1);
+        assert_eq!(t.view_text(), vec!["L08", "L09", "L10"]);
+        // Back to the live bottom.
+        t.scroll_to_bottom();
+        assert_eq!(t.view_offset(), 0);
+        assert_eq!(t.view_text(), vec!["L09", "L10", ""]);
+    }
+
+    #[test]
+    fn scroll_view_clamps_to_oldest_and_bottom() {
+        let mut t = ten_lines();
+        t.scroll_view_up(999);
+        assert_eq!(t.view_offset(), t.scrollback_len());
+        assert_eq!(t.view_text(), vec!["L01", "L02", "L03"]);
+        t.scroll_view_down(999);
+        assert_eq!(t.view_offset(), 0);
+        assert_eq!(t.view_text(), vec!["L09", "L10", ""]);
+    }
+
+    #[test]
+    fn new_output_keeps_the_view_on_the_same_lines() {
+        let mut t = ten_lines();
+        t.scroll_view_up(2);
+        assert_eq!(t.view_text(), vec!["L07", "L08", "L09"]);
+        // One more line scrolls into the ring; the view stays
+        // on lines 7, 8, 9 (the offset grows by one).
+        t.feed(b"L11\r\n");
+        assert_eq!(t.scrollback_len(), 9);
+        assert_eq!(t.view_offset(), 3);
+        assert_eq!(t.view_text(), vec!["L07", "L08", "L09"]);
+        // The live screen moved on underneath the view.
+        assert_eq!(text(&t), vec!["L10", "L11", ""]);
+    }
+
+    #[test]
+    fn clear_scrollback_resets_the_view() {
+        let mut t = ten_lines();
+        t.scroll_view_up(2);
+        assert!(t.in_scrollback());
+        t.feed(b"\x1b[3J");
+        assert_eq!(t.scrollback_len(), 0);
+        assert_eq!(t.view_offset(), 0);
+        assert!(!t.in_scrollback());
+        assert_eq!(t.view_text(), text(&t));
+    }
+
+    #[test]
+    fn view_row_is_none_past_the_grid() {
+        let t = ten_lines();
+        assert!(t.view_row(3).is_none());
+        assert_eq!(t.view_cell(0, 0).unwrap().ch, 'L');
+        assert!(t.view_cell(99, 0).is_none());
     }
 }

@@ -111,6 +111,74 @@ fn ctrl_c(writer: &OwnedFd) {
     rustix::io::write(writer, &key_bytes(29, 0)).unwrap();
 }
 
+/// Any evdev event: `ty` 2 = EV_REL, 3 = EV_ABS. (Same shape
+/// as the shell tests' helper.)
+fn event_bytes(ty: u16, code: u16, value: i32) -> [u8; 24] {
+    let mut b = [0u8; 24];
+    b[16..18].copy_from_slice(&ty.to_ne_bytes());
+    b[18..20].copy_from_slice(&code.to_ne_bytes());
+    b[20..24].copy_from_slice(&value.to_ne_bytes());
+    b
+}
+
+/// Hold Left Shift, press PageUp (104) or PageDown (109)
+/// once, release Shift.
+fn shift_page(writer: &OwnedFd, code: u16) {
+    rustix::io::write(writer, &key_bytes(42, 1)).unwrap(); // LShift
+    key(writer, code);
+    rustix::io::write(writer, &key_bytes(42, 0)).unwrap();
+}
+
+/// A wheel step: EV_REL REL_WHEEL (code 8). Negative is wheel
+/// up (toward older output), positive is wheel down (toward
+/// the live bottom).
+fn wheel(writer: &OwnedFd, steps: i32) {
+    rustix::io::write(writer, &event_bytes(2, 8, steps)).unwrap();
+}
+
+/// A small pointer motion, so the compositor sets pointer
+/// focus on the terminal window (focus is only set on motion).
+fn pointer_motion(writer: &OwnedFd) {
+    rustix::io::write(writer, &event_bytes(2, 1, -1)).unwrap(); // REL_Y
+}
+
+/// The scrollbar is the 4 px strip at the window's right
+/// edge: global x 828..831, y 184..583. Track and thumb
+/// colors, as RGBA in the compositor's frame.
+const TRACK: [u8; 4] = [0x1E, 0x1E, 0x1E, 0xFF];
+const THUMB: [u8; 4] = [0x3E, 0x88, 0xFF, 0xFF];
+
+/// The scrollbar thumb is at the top of the bar (the view is
+/// at the oldest lines).
+fn thumb_at_top(px: &[u8]) -> bool {
+    px_at(px, 1024, 830, 184) == THUMB && px_at(px, 1024, 830, 583) == TRACK
+}
+
+/// The scrollbar thumb is at the bottom of the bar (the view
+/// is live).
+fn thumb_at_bottom(px: &[u8]) -> bool {
+    px_at(px, 1024, 830, 184) == TRACK && px_at(px, 1024, 830, 583) == THUMB
+}
+
+/// Row 0 reads "LINE1": 'L' at cell 0 (row 0 col 0 set),
+/// '1' at cell 4 (row 0 col 1 clear — a '3' would be set),
+/// and no sixth character at cell 5.
+fn row0_is_line1(px: &[u8]) -> bool {
+    let (x0, y0) = cell_px(0, 0, 0, 0);
+    let (x4, _) = cell_px(4, 0, 1, 0);
+    let (x5, _) = cell_px(5, 0, 1, 0);
+    px_at(px, 1024, x0, y0) == WHITE
+        && px_at(px, 1024, x4, y0) == DARK
+        && px_at(px, 1024, x5, y0) == DARK
+}
+
+/// Row 0 reads "LINE34" (the live top row after 60 lines):
+/// '3' at cell 4 has row 0 col 1 set, where '1' would not.
+fn row0_is_line34(px: &[u8]) -> bool {
+    let (x4, y0) = cell_px(4, 0, 1, 0);
+    px_at(px, 1024, x4, y0) == WHITE
+}
+
 fn make_compositor(socket_path: &str) -> (Compositor<MockBackend>, OwnedFd) {
     let (reader, writer) = rustix::pipe::pipe().unwrap();
     let mut comp = Compositor::new(
@@ -400,6 +468,177 @@ fn terminal_clear_screen() {
 
     // Ctrl-C kills the trailing sleep; the shell exits and the
     // terminal quits.
+    ctrl_c(&input_writer);
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, TerminalEvent::ChildExited)
+    })
+    .expect("terminal never reported the child exiting");
+    let done = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("terminal thread never returned");
+    assert!(done.is_ok(), "terminal run failed: {done:?}");
+    let _ = std::fs::remove_file(&wl_socket);
+}
+
+#[test]
+fn terminal_scrollback_shift_pageup_down_and_typing_exits() {
+    let _guard = lock();
+    let tag = "scroll";
+    let wl_socket = format!("/tmp/rust-terminal-it-wl-{tag}-{}.sock", std::process::id());
+    let (mut comp, input_writer) = make_compositor(&wl_socket);
+    // 60 lines on a 28-row screen: 33 lines of scrollback,
+    // the live screen holds lines 34..60 plus a blank row.
+    let (ev_rx, done_rx) = start_terminal(
+        &wl_socket,
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            "for i in $(seq 1 60); do echo \"LINE$i\"; done; sleep 30".to_string(),
+        ],
+    );
+
+    let shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 192, 184) == WHITE)
+            .unwrap_or(false)
+    });
+    assert!(shown, "terminal window never appeared in the frame");
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, TerminalEvent::Entered)
+    })
+    .expect("terminal never got keyboard enter");
+
+    // Wait for the scrollback to exist: the scrollbar track
+    // appears at the top of the bar (before that the pixel is
+    // the terminal's dark background).
+    let has_scrollback = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 830, 184) == TRACK)
+            .unwrap_or(false)
+    });
+    assert!(has_scrollback, "scrollback never appeared");
+
+    // Live bottom: the thumb is at the bottom of the bar.
+    let live = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| thumb_at_bottom(&px))
+            .unwrap_or(false)
+    });
+    assert!(live, "scrollbar thumb was not at the bottom");
+
+    // Two Shift+PageUp presses (one screenful each) reach the
+    // oldest lines: row 0 is "LINE1", the thumb is at the top.
+    shift_page(&input_writer, 104); // PageUp
+    shift_page(&input_writer, 104);
+    let at_top = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| row0_is_line1(&px) && thumb_at_top(&px))
+            .unwrap_or(false)
+    });
+    assert!(
+        at_top,
+        "Shift+PageUp did not reach the oldest lines (LINE1 / thumb at top)"
+    );
+
+    // Two Shift+PageDown presses return to the live bottom:
+    // row 0 is "LINE34" again, the thumb is at the bottom.
+    shift_page(&input_writer, 109); // PageDown
+    shift_page(&input_writer, 109);
+    let back = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| row0_is_line34(&px) && thumb_at_bottom(&px))
+            .unwrap_or(false)
+    });
+    assert!(back, "Shift+PageDown did not return to the live bottom");
+
+    // One Shift+PageUp, then a typed key: typing exits
+    // scrollback mode and the view returns to the live bottom
+    // (the 'x' goes to the pty — `sleep` is foreground, so
+    // nothing echoes; the thumb position is the assertion).
+    shift_page(&input_writer, 104);
+    let up = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| !thumb_at_bottom(&px))
+            .unwrap_or(false)
+    });
+    assert!(up, "Shift+PageUp did not leave the live bottom");
+    key(&input_writer, 45); // 'x'
+    let exited = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| thumb_at_bottom(&px))
+            .unwrap_or(false)
+    });
+    assert!(exited, "typing did not exit scrollback mode");
+
+    ctrl_c(&input_writer);
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, TerminalEvent::ChildExited)
+    })
+    .expect("terminal never reported the child exiting");
+    let done = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("terminal thread never returned");
+    assert!(done.is_ok(), "terminal run failed: {done:?}");
+    let _ = std::fs::remove_file(&wl_socket);
+}
+
+#[test]
+fn terminal_scrollback_wheel_scrolls() {
+    let _guard = lock();
+    let tag = "wheel";
+    let wl_socket = format!("/tmp/rust-terminal-it-wl-{tag}-{}.sock", std::process::id());
+    let (mut comp, input_writer) = make_compositor(&wl_socket);
+    let (ev_rx, done_rx) = start_terminal(
+        &wl_socket,
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            "for i in $(seq 1 60); do echo \"LINE$i\"; done; sleep 30".to_string(),
+        ],
+    );
+
+    let shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 192, 184) == WHITE)
+            .unwrap_or(false)
+    });
+    assert!(shown, "terminal window never appeared in the frame");
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, TerminalEvent::Entered)
+    })
+    .expect("terminal never got keyboard enter");
+    let has_scrollback = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 830, 184) == TRACK)
+            .unwrap_or(false)
+    });
+    assert!(has_scrollback, "scrollback never appeared");
+
+    // Pointer focus is only set on motion: move the pointer a
+    // pixel (it starts over the terminal window), then wheel
+    // up 12 steps — 36 lines, past the 33 lines of scrollback,
+    // so the view lands at the oldest lines.
+    pointer_motion(&input_writer);
+    wheel(&input_writer, -12);
+    let at_top = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| row0_is_line1(&px) && thumb_at_top(&px))
+            .unwrap_or(false)
+    });
+    assert!(
+        at_top,
+        "wheel up did not reach the oldest lines (LINE1 / thumb at top)"
+    );
+
+    // Wheel down 12 steps returns to the live bottom.
+    wheel(&input_writer, 12);
+    let back = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| row0_is_line34(&px) && thumb_at_bottom(&px))
+            .unwrap_or(false)
+    });
+    assert!(back, "wheel down did not return to the live bottom");
+
     ctrl_c(&input_writer);
     wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
         matches!(e, TerminalEvent::ChildExited)

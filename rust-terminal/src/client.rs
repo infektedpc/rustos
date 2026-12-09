@@ -16,8 +16,10 @@
 //! The event loop waits on both the Wayland socket and the pty
 //! master. When the child exits, the master hits EOF and the
 //! terminal quits — the terminal's lifetime is the shell's
-//! lifetime. The pointer is deliberately not bound: this slice
-//! has no mouse selection, so it never asks for `wl_pointer`.
+//! lifetime. The pointer is bound for wheel scrolling only:
+//! the wheel scrolls the view through the scrollback (see
+//! [`crate::term::Terminal::scroll_view_up`]), and there is no
+//! mouse selection, so motion / button events are ignored.
 //!
 //! The shm buffer is a single memfd rewritten in place on every
 //! redraw (the compositor releases the buffer after reading it,
@@ -32,7 +34,8 @@ use std::time::Duration;
 
 use polling::{Event, Poller};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols::xdg::shell::client::{
@@ -40,7 +43,7 @@ use wayland_protocols::xdg::shell::client::{
     xdg_wm_base::XdgWmBase,
 };
 
-use crate::keys::{key_to_bytes, Modifiers};
+use crate::keys::{key_to_bytes, scroll_key, Modifiers, ScrollKey};
 use crate::pty::Pty;
 use crate::render::{cols_for, render, rows_for};
 use crate::term::Terminal;
@@ -102,6 +105,17 @@ pub struct TerminalState {
     xdg_surface: Option<XdgSurface>,
     toplevel: Option<XdgToplevel>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// The pointer, bound for wheel scrolling only (no mouse
+    /// selection in this slice).
+    pointer: Option<wl_pointer::WlPointer>,
+    /// Wheel input accumulated since the last `frame` event:
+    /// the raw axis value (in scroll units, 10 per discrete
+    /// step) and the discrete step count. `axis_discrete`
+    /// wins over the raw value when both arrive — they
+    /// describe the same gesture, and applying both would
+    /// double-scroll.
+    wheel_value: f64,
+    wheel_steps: i32,
     /// The shm pool fd (kept alive while the pool exists).
     pool_fd: Option<OwnedFd>,
     buffer: Option<wl_buffer::WlBuffer>,
@@ -135,6 +149,9 @@ impl TerminalState {
             xdg_surface: None,
             toplevel: None,
             keyboard: None,
+            pointer: None,
+            wheel_value: 0.0,
+            wheel_steps: 0,
             pool_fd: None,
             buffer: None,
             buffer_size: None,
@@ -295,6 +312,39 @@ impl TerminalState {
         surface.commit();
         self.dirty = false;
     }
+
+    /// Apply the wheel input accumulated since the last
+    /// `frame` event to the view. Discrete steps win over the
+    /// raw axis value (they describe the same gesture).
+    /// Positive is wheel-down, toward the live bottom; a wheel
+    /// up from the live bottom enters scrollback mode. Three
+    /// lines per step. A frame with no wheel input is a no-op.
+    /// This compositor always sends `frame` (pointer version
+    /// 5), so a pre-v5 pointer that sends axis events without
+    /// frames would never scroll here — documented, not
+    /// papered over.
+    fn apply_wheel(&mut self) {
+        let steps = if self.wheel_steps != 0 {
+            let steps = std::mem::replace(&mut self.wheel_steps, 0);
+            self.wheel_value = 0.0;
+            steps
+        } else {
+            // One discrete step is 10 scroll units (the
+            // libinput / weston convention); keep the
+            // sub-step remainder for the next frame.
+            let steps = (self.wheel_value / 10.0).round() as i32;
+            self.wheel_value -= steps as f64 * 10.0;
+            steps
+        };
+        if steps > 0 {
+            self.term.scroll_view_down(3 * steps as usize);
+        } else if steps < 0 {
+            self.term.scroll_view_up(3 * (-steps) as usize);
+        } else {
+            return;
+        }
+        self.dirty = true;
+    }
 }
 
 // -- Wayland dispatch ----------------------------------------------
@@ -415,8 +465,12 @@ impl Dispatch<wl_seat::WlSeat, ()> for TerminalState {
                 let keyboard = state.seat.as_ref().unwrap().get_keyboard(qh, ());
                 state.keyboard = Some(keyboard);
             }
-            // The pointer is deliberately not bound: this slice
-            // has no mouse selection, so it never asks for one.
+            if caps.contains(wl_seat::Capability::Pointer) {
+                // Wheel scrolling only: motion and buttons are
+                // ignored (no mouse selection in this slice).
+                let pointer = state.seat.as_ref().unwrap().get_pointer(qh, ());
+                state.pointer = Some(pointer);
+            }
         }
     }
 }
@@ -477,7 +531,30 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for TerminalState {
                 if state.mods.update(key, true) {
                     return;
                 }
+                // Shift+PageUp / Shift+PageDown scroll the
+                // view through the scrollback; they never
+                // reach the pty. One screenful per press.
+                if let Some(scroll) = scroll_key(key, &state.mods) {
+                    match scroll {
+                        ScrollKey::Up => {
+                            let rows = state.term.rows;
+                            state.term.scroll_view_up(rows);
+                        }
+                        ScrollKey::Down => {
+                            let rows = state.term.rows;
+                            state.term.scroll_view_down(rows);
+                        }
+                    }
+                    state.dirty = true;
+                    return;
+                }
                 if let Some(bytes) = key_to_bytes(key, &state.mods) {
+                    // Any key that types exits scrollback mode
+                    // first, back to the live bottom — the
+                    // bytes still go to the pty as usual.
+                    if state.term.in_scrollback() {
+                        state.term.scroll_to_bottom();
+                    }
                     if let Err(e) = state.pty.write(&bytes) {
                         eprintln!("[terminal] cannot write pty: {e}");
                     }
@@ -487,6 +564,45 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for TerminalState {
             // never sends one (see wayland.rs — it forwards
             // raw key events only), so the modifiers are
             // tracked from the modifier keys themselves.
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for TerminalState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            // Wheel: accumulate, apply on `frame` (see
+            // `apply_wheel`). Horizontal scroll has no meaning
+            // in a terminal and is ignored.
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                if matches!(
+                    axis,
+                    wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll)
+                ) {
+                    state.wheel_value += value;
+                }
+            }
+            wl_pointer::Event::AxisDiscrete { axis, discrete } => {
+                if matches!(
+                    axis,
+                    wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll)
+                ) {
+                    state.wheel_steps += discrete;
+                }
+            }
+            wl_pointer::Event::Frame => {
+                state.apply_wheel();
+            }
+            // Enter / leave / motion / button: no mouse
+            // selection in this slice, so nothing to do.
             _ => {}
         }
     }

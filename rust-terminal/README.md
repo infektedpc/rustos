@@ -48,15 +48,39 @@ solid block — the cursor cell drawn with foreground and
 background swapped — and it does **not** blink: blinking
 would need a timer in the event loop and would make the
 pixels time-dependent. A solid cursor is the documented
-first-slice choice.
+first-slice choice. In scrollback mode the cursor is hidden:
+the live cursor is not in the view.
 
-The terminal keeps a scrollback ring of 1000 lines, but this
-slice never shows it (no scrollback viewer, no search) — it
-is kept for later pieces. Wrapping is *deferred* (the
-real-terminal behavior): text that exactly fills the last
-column does not scroll until the next printable character
-arrives — the cursor sits at the last column with the wrap
-pending, and any cursor movement or erase cancels it.
+## Scrollback
+
+The terminal keeps a scrollback ring of 1000 lines, and the
+view can move through it:
+
+- **Shift+PageUp** scrolls the view one screenful toward
+  older output; **Shift+PageDown** one screenful toward the
+  live bottom. Each press moves one screenful, clamped to
+  the oldest lines / the live bottom.
+- The **mouse wheel** scrolls the view 3 lines per step
+  (wheel up from the live bottom enters scrollback mode).
+- While the view is up, the pty keeps running and new output
+  keeps appending to the ring and the screen — the view stays
+  on the same lines until the user returns to the bottom.
+- **Any key that types exits scrollback mode**: a printable
+  key, Enter, Tab, Backspace, an arrow key, or a Ctrl
+  combination returns the view to the live bottom first, and
+  the bytes still go to the pty as usual. Modifier-only keys
+  and the scroll keys themselves do not exit the mode.
+- A **scrollbar** is drawn on the right edge (a 4 px strip)
+  whenever the ring holds any lines: the track is a darker
+  grey, the thumb is Pluto accent blue `#3E88FF`, its height
+  is proportional to visible rows / total lines (floored at
+  8 px), and its position shows the view's offset — top for
+  the oldest lines, bottom for live. With no scrollback there
+  is no bar. The bar sits over the last column's spacing, so
+  for the default 640 px window it covers no glyph at all.
+
+Plain PageUp / PageDown (no Shift) send `ESC[5~` /
+`ESC[6~` to the pty, so programs like `less` keep working.
 
 ## Keys
 
@@ -68,6 +92,8 @@ pending, and any cursor movement or erase cancels it.
 | Backspace | `0x7F` |
 | Escape | `0x1B` |
 | Up / Down / Right / Left | `ESC[A` / `ESC[B` / `ESC[C` / `ESC[D` |
+| PageUp / PageDown | `ESC[5~` / `ESC[6~` |
+| Shift+PageUp / Shift+PageDown | Scroll the view through the scrollback (never sent to the pty) |
 | Ctrl + letter | The control code (`Ctrl-C` → `0x03`, `Ctrl-D` → `0x04`, ...) |
 | Ctrl + `[` / `\` / `]` | `0x1B` / `0x1C` / `0x1D` |
 | Ctrl + anything else | Nothing |
@@ -83,8 +109,15 @@ window gains focus is still honored. Alt combinations
 produce nothing in this slice. F-keys and unknown keys
 produce nothing.
 
-The pointer is deliberately not bound: this slice has no
-mouse selection, so it never asks for `wl_pointer`.
+The pointer is bound for wheel scrolling only (see
+Scrollback): motion and button events are ignored, since
+this slice has no mouse selection. The wheel uses
+`axis_discrete` (pointer version 5, which this compositor
+serves); the raw `axis` value is accumulated and applied on
+`frame`, so a smooth-scroll source without discrete steps
+still scrolls. A pre-v5 pointer that sends axis events
+without frames would never scroll here — a documented limit,
+not a silent one.
 
 ## Resize
 
@@ -136,6 +169,6 @@ recreates them at the new size.
 
 ## What is NOT in this slice
 
-Tabs, split panes, font selection, scrollback viewing or
-search, clipboard, mouse selection, Alt combinations,
+Tabs, split panes, font selection, scrollback search,
+clipboard, mouse selection, Alt combinations,
 xkbcommon layouts, or a blinking cursor.

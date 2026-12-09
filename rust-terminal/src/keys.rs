@@ -18,6 +18,9 @@
 //!   Escape → `0x1B`
 //! - Up/Down/Right/Left → the `ESC[A` / `ESC[B` / `ESC[C` /
 //!   `ESC[D` sequences
+//! - PageUp / PageDown → `ESC[5~` / `ESC[6~`; with Shift held
+//!   they are scrollback keys instead (see [`scroll_key`]) and
+//!   never reach the pty
 //! - modifier keys and unknown keys: no bytes at all
 
 /// XKB keycodes (evdev code + 8) for the modifier keys.
@@ -39,6 +42,34 @@ pub const KEY_DOWN: u32 = 116; // evdev 108
 pub const KEY_LEFT: u32 = 113; // evdev 105
 pub const KEY_RIGHT: u32 = 114; // evdev 106
 pub const KEY_SPACE: u32 = 65; // evdev 57
+pub const KEY_PAGE_UP: u32 = 112; // evdev 104
+pub const KEY_PAGE_DOWN: u32 = 117; // evdev 105
+
+/// What a scrollback key does. Shift+PageUp scrolls the view
+/// one screenful toward older output, Shift+PageDown one
+/// screenful toward the live bottom. These keys never reach
+/// the pty — the client intercepts them before `key_to_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollKey {
+    Up,
+    Down,
+}
+
+/// Classify a key press as a scrollback key, if it is one.
+/// Only Shift+PageUp / Shift+PageDown count: plain PageUp /
+/// PageDown go to the pty (`ESC[5~` / `ESC[6~`, so programs
+/// like `less` keep working), and Ctrl or Alt held means the
+/// combination is not a scroll key.
+pub fn scroll_key(key: u32, mods: &Modifiers) -> Option<ScrollKey> {
+    if !mods.shift || mods.ctrl || mods.alt {
+        return None;
+    }
+    match key {
+        KEY_PAGE_UP => Some(ScrollKey::Up),
+        KEY_PAGE_DOWN => Some(ScrollKey::Down),
+        _ => None,
+    }
+}
 
 /// Modifier state, tracked from the modifier keys' own
 /// press/release events (and seeded from `enter`'s held-keys
@@ -149,6 +180,8 @@ pub fn key_to_bytes(key: u32, mods: &Modifiers) -> Option<Vec<u8>> {
         KEY_DOWN => Some(b"\x1b[B".to_vec()),
         KEY_RIGHT => Some(b"\x1b[C".to_vec()),
         KEY_LEFT => Some(b"\x1b[D".to_vec()),
+        KEY_PAGE_UP => Some(b"\x1b[5~".to_vec()),
+        KEY_PAGE_DOWN => Some(b"\x1b[6~".to_vec()),
         KEY_SPACE => {
             // Ctrl-Space is NUL (0x00) on a real terminal.
             if mods.ctrl {
@@ -218,6 +251,33 @@ mod tests {
         assert_eq!(key_to_bytes(KEY_DOWN, &m), Some(b"\x1b[B".to_vec()));
         assert_eq!(key_to_bytes(KEY_RIGHT, &m), Some(b"\x1b[C".to_vec()));
         assert_eq!(key_to_bytes(KEY_LEFT, &m), Some(b"\x1b[D".to_vec()));
+        // Plain PageUp / PageDown go to the pty as the
+        // application sequences (Shift+ them is scrollback —
+        // see scroll_keys_need_shift — and never reaches here).
+        assert_eq!(key_to_bytes(KEY_PAGE_UP, &m), Some(b"\x1b[5~".to_vec()));
+        assert_eq!(key_to_bytes(KEY_PAGE_DOWN, &m), Some(b"\x1b[6~".to_vec()));
+    }
+
+    #[test]
+    fn scroll_keys_need_shift() {
+        let m = mods();
+        let mut shift = mods();
+        shift.shift = true;
+        assert_eq!(scroll_key(KEY_PAGE_UP, &shift), Some(ScrollKey::Up));
+        assert_eq!(scroll_key(KEY_PAGE_DOWN, &shift), Some(ScrollKey::Down));
+        // No Shift: not a scroll key (it goes to the pty).
+        assert_eq!(scroll_key(KEY_PAGE_UP, &m), None);
+        assert_eq!(scroll_key(KEY_PAGE_DOWN, &m), None);
+        // Other keys, even with Shift: not scroll keys.
+        assert_eq!(scroll_key(KEY_UP, &shift), None);
+        assert_eq!(scroll_key(38, &shift), None);
+        // Ctrl or Alt held: not a scroll key.
+        let mut ctrl_shift = shift;
+        ctrl_shift.ctrl = true;
+        assert_eq!(scroll_key(KEY_PAGE_UP, &ctrl_shift), None);
+        let mut alt_shift = shift;
+        alt_shift.alt = true;
+        assert_eq!(scroll_key(KEY_PAGE_DOWN, &alt_shift), None);
     }
 
     #[test]
