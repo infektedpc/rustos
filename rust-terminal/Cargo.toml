@@ -1,0 +1,46 @@
+[package]
+name = "rust-terminal"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS terminal client: a Wayland xdg_toplevel window running a shell in a pty, rendered with the launcher's built-in 5x7 bitmap font."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "rust-terminal"
+path = "src/main.rs"
+
+[lib]
+name = "rust_terminal"
+path = "src/lib.rs"
+
+[dependencies]
+# The Wayland client (pure Rust — the same crates the
+# compositor's server side uses, client half).
+wayland-client = "0.31"
+wayland-backend = "0.3"
+wayland-protocols = { version = "0.32", features = ["client"] }
+# memfd for the shm pool.
+rustix = { version = "0.38", features = ["fs"] }
+# The pty: `forkpty` spawns the shell already a session leader
+# with the slave as its controlling terminal; the TIOCSWINSZ
+# ioctl resizes it; `killpg` sends SIGWINCH. (nix's `pty`
+# module is gated behind its `term` feature.)
+nix = { version = "0.31", features = ["process", "signal", "ioctl", "term"] }
+# The built-in 5x7 bitmap font — the same one the launcher
+# uses, one source of truth instead of a second copy.
+rust-shell = { path = "../rust-shell" }
+# The event loop waits on the Wayland socket and the pty master.
+polling = "3.7"
+
+[profile.release]
+opt-level = "z"     # Optimize for binary size
+lto = true          # Link-time optimization
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+# The integration test drives the real compositor in-process
+# (mock backend) and a real pty, the same pattern as
+# `rust-shell/tests/shell.rs`.
+rust-compositor = { path = "../rust-compositor" }
+rustix = { version = "0.38", features = ["fs", "pipe"] }

@@ -66,3 +66,19 @@ restart = "OnFailure"
 # to PID 1 over the initctl socket. There is no `ready_socket`
 # for the compositor yet, so the shell retries its Wayland
 # connect until the compositor's socket appears.
+
+[[service]]
+name = "terminal"
+exec = "rust-terminal"
+after = ["compositor"]
+restart = "OnFailure"
+# `rust-terminal` is the desktop terminal (crate
+# `~/workspace/rust-os/rust-terminal/`): a Wayland client on the
+# compositor's socket that runs `/bin/sh` in a pty in a
+# 640x400 window. It needs no capabilities — it talks to the
+# compositor over Wayland only. Like the shell, it retries its
+# Wayland connect until the compositor's socket appears. The
+# launcher lists it, so Enter on its row starts it; it quits
+# when its shell exits. (In the QEMU guest it needs a shell in
+# the initramfs first — the current one has no `/bin/sh` yet.)
+
