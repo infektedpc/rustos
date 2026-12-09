@@ -22,6 +22,7 @@ use crate::backend::Backend;
 use crate::frame::{first_frame, Frame};
 use crate::input::{Drain, InputReader, KeyEvent};
 use crate::seat::SeatLink;
+use crate::wayland::WaylandServer;
 
 /// The compositor: a backend, an input reader, a seat link, and
 /// the frame it keeps presenting.
@@ -29,6 +30,10 @@ pub struct Compositor<B: Backend> {
     backend: B,
     input: Option<InputReader>,
     seat: Option<SeatLink>,
+    /// The Wayland server, when the `--wayland` flag is given.
+    /// `None` means no clients: the frame is just the desktop
+    /// chrome.
+    wayland: Option<WaylandServer>,
     frame: Frame,
     /// Frames presented so far (drives `--frames N`).
     pub presented: u64,
@@ -54,11 +59,15 @@ impl<B: Backend> Compositor<B> {
     /// are the passed fds (3 and 4 under the supervisor); either
     /// may be `None` — a missing GPU fd fails `init`, a missing
     /// input fd just means no input until the seat provides one.
+    /// `wayland_socket` is `Some(path)` when the compositor
+    /// should serve Wayland clients on that socket; a socket that
+    /// cannot be bound fails the build with a clear error.
     pub fn new(
         mut backend: B,
         gpu_fd: Option<OwnedFd>,
         input_fd: Option<OwnedFd>,
         seat_socket: Option<String>,
+        wayland_socket: Option<String>,
     ) -> Result<Self, String> {
         let (width, height) = backend.init(gpu_fd)?;
         let frame = first_frame(width, height);
@@ -77,6 +86,10 @@ impl<B: Backend> Compositor<B> {
                 }
             }
         }
+        let wayland = match wayland_socket {
+            Some(path) => Some(WaylandServer::new(&path, (width, height))?),
+            None => None,
+        };
         println!(
             "[compositor] backend {} up: {width}x{height}",
             backend.name()
@@ -85,6 +98,7 @@ impl<B: Backend> Compositor<B> {
             backend,
             input,
             seat,
+            wayland,
             frame,
             presented: 0,
             handled_keys: Vec::new(),
@@ -116,6 +130,12 @@ impl<B: Backend> Compositor<B> {
     /// Poll the seat this often (tests shorten it).
     pub fn set_session_interval(&mut self, interval: Duration) {
         self.session_interval = interval;
+    }
+
+    /// The Wayland server, if one is running (tests inspect its
+    /// windows through this).
+    pub fn wayland(&self) -> Option<&WaylandServer> {
+        self.wayland.as_ref()
     }
 
     /// The current frame (tests assert on it).
@@ -157,7 +177,9 @@ impl<B: Backend> Compositor<B> {
     /// One step: drain input, present on the frame interval, poll
     /// the seat on the session interval.
     pub fn step(&mut self) {
-        // Input first: drain whatever arrived, log the keys.
+        // Input first: drain whatever arrived, log the keys,
+        // and forward them to the focused Wayland client (if
+        // any — unfocused keys belong to the shell, later).
         let mut input_eof = false;
         let mut input_revoked = false;
         if let Some(reader) = self.input.as_mut() {
@@ -165,6 +187,9 @@ impl<B: Backend> Compositor<B> {
                 Drain::Events(keys) => {
                     for key in keys {
                         println!("[compositor] key {} {:?}", key.name(), key.state);
+                        if let Some(server) = self.wayland.as_mut() {
+                            server.send_key(key);
+                        }
                         self.handled_keys.push(key);
                     }
                 }
@@ -184,13 +209,26 @@ impl<B: Backend> Compositor<B> {
             self.refresh_inputs();
         }
 
+        // Wayland: dispatch client requests (non-blocking), then
+        // rebuild the frame's window images from the mapped
+        // windows. This runs every step, so a commit lands in the
+        // next present at most one frame interval later.
+        if let Some(server) = self.wayland.as_mut() {
+            server.dispatch();
+            server.compose_into(&mut self.frame);
+        }
+
         // Present on the frame interval. A failure (no DRM master
         // during a switch) is logged and retried next frame.
+        // Frame callbacks fire after a successful present.
         if self.last_present.elapsed() >= self.frame_interval {
             match self.backend.present(&self.frame) {
                 Ok(()) => {
                     self.presented += 1;
                     self.last_present = Instant::now();
+                    if let Some(server) = self.wayland.as_mut() {
+                        server.fire_frame_callbacks();
+                    }
                 }
                 Err(e) => {
                     println!("[compositor] present failed: {e}; retrying next frame");
@@ -332,7 +370,8 @@ mod tests {
     #[test]
     fn frame_loop_presents_and_handles_keys() {
         let (reader, writer) = rustix::pipe::pipe().unwrap();
-        let mut comp = Compositor::new(MockBackend::default(), None, Some(reader), None).unwrap();
+        let mut comp =
+            Compositor::new(MockBackend::default(), None, Some(reader), None, None).unwrap();
         comp.set_frame_interval(Duration::from_millis(0));
         comp.set_session_interval(Duration::from_secs(3600));
         // Feed two key events into the pipe.
@@ -356,7 +395,8 @@ mod tests {
     fn input_eof_stops_input_without_stopping_frames() {
         let (reader, writer) = rustix::pipe::pipe().unwrap();
         drop(writer); // immediate EOF
-        let mut comp = Compositor::new(MockBackend::default(), None, Some(reader), None).unwrap();
+        let mut comp =
+            Compositor::new(MockBackend::default(), None, Some(reader), None, None).unwrap();
         comp.set_frame_interval(Duration::from_millis(0));
         comp.step();
         assert_eq!(comp.presented, 1);
@@ -368,7 +408,8 @@ mod tests {
     #[test]
     fn refresh_without_a_seat_link_drops_input() {
         let (reader, _writer) = rustix::pipe::pipe().unwrap();
-        let mut comp = Compositor::new(MockBackend::default(), None, Some(reader), None).unwrap();
+        let mut comp =
+            Compositor::new(MockBackend::default(), None, Some(reader), None, None).unwrap();
         comp.refresh_inputs();
         assert!(comp.input.is_none());
     }

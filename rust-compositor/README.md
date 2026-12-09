@@ -47,6 +47,8 @@ error instead of starting half-blind.
 3. **Frame loop** — presents at ~60 fps, reads evdev input,
    logs key presses (`key KEY_A Pressed`).
 4. **Session-switch re-request** — see below.
+5. **Wayland server, first slice** — serves client windows
+   over a Unix socket; see "Wayland" below.
 
 ## Backend choice: wgpu-direct, not smithay
 
@@ -89,6 +91,48 @@ The mock replaces **only the display**. Fd intake, input
 parsing, and the seat-switch re-request are identical in both
 modes — the mock-mode smoke test proves the same code paths
 the real backend takes.
+
+## Wayland
+
+The compositor is a Wayland server, first slice — a client
+can now open a window on it. The socket is created with
+`--wayland` (default path) or `--wayland-socket <path>`; the
+default path is `$XDG_RUNTIME_DIR/wayland-0`, falling back to
+`/run/wayland-0` when `XDG_RUNTIME_DIR` is unset. A socket
+that cannot be bound fails startup with a clear error.
+
+Served, via the pure-Rust `wayland-server` crate (0.31) plus
+`wayland-protocols` (0.32) for xdg-shell — **not** smithay,
+which still does not build here:
+
+- `wl_compositor` v4 + `wl_surface` — surfaces.
+- `wl_shm` v1 — shm buffers (Argb8888 / Xrgb8888 only; any
+  other format is a protocol error that kills the client).
+- `wl_seat` v5 — keyboard only, named `seat0`, with a minimal
+  XKB keymap (evdev codes + 8) and repeat info 25/500.
+- `xdg_wm_base` v3 + `xdg_surface` + `xdg_toplevel` —
+  toplevel windows. (Popups are accepted and ignored.)
+
+**Window placement:** a mapped toplevel is centered on the
+output at its buffer size, clipped to the origin. No tiling,
+no overlap policy yet — windows stack in map order, newest
+mapped on top (surface creation order is a race between
+clients, so it does not decide stacking), and the frame blits
+each mapped window's pixels (CPU copy from its shm pool) over
+the background and rects.
+
+**Keyboard focus:** focus follows the topmost mapped window.
+Evdev key events the compositor already reads are forwarded
+to the focused client's `wl_keyboard` as key events (XKB
+code = evdev code + 8, states Pressed/Released/Repeated);
+entering a newly focused client re-sends the currently
+pressed keys. Frame callbacks fire after a successful present.
+
+**Titles:** the xdg_toplevel title is recorded and logged on
+first map (`mapped window "red" 200x100 at (412, 334)`).
+
+**Disconnects:** surface destroy or client disconnect removes
+the window from the frame; the loop never wedges on it.
 
 ## Session switches
 
@@ -141,12 +185,16 @@ On a dev host, headless (mock backend, 5 frames, no seat):
 
 ```bash
 cargo run -- --mock --frames 5 --seat-socket /tmp/no-seat.sock \
+  --wayland-socket /tmp/wayland-0 \
   3</dev/null 4</tmp/events
 ```
 
 (`3<` / `4<` hand the binary its fds; `/tmp/events` is a file
-of raw evdev events. Without `--mock` on a host with no DRM,
-`init` fails cleanly with "no connected DRM connector".)
+of raw evdev events. `--wayland-socket` points the Wayland
+server at a socket under `/tmp` instead of the default
+`$XDG_RUNTIME_DIR/wayland-0`; omit `--wayland` entirely to
+run with no Wayland server. Without `--mock` on a host with no
+DRM, `init` fails cleanly with "no connected DRM connector".)
 
 ## Build
 
@@ -185,6 +233,10 @@ same as `rust-init`); it cannot be linked on this VM.
   reader (key events; EOF; revoke detection).
 - `src/seat.rs` — the seat link: active-session polling and
   input re-request, over the supervisor's seat client.
+- `src/wayland.rs` — the Wayland server: globals, dispatch,
+  focus, keyboard forwarding, frame callbacks.
+- `src/windows.rs` — window management: shm pools/buffers,
+  mapped toplevels, placement, disconnect cleanup.
 - `src/compositor.rs` — the core: one frame loop (input drain,
   present on the frame interval, seat poll on the session
   interval), backend-agnostic.
@@ -193,16 +245,25 @@ same as `rust-init`); it cannot be linked on this VM.
 - `tests/fd_intake.rs` — the binary really reads fds 3/4.
 - `tests/switch_rerequest.rs` — a session change makes the
   compositor re-request its inputs (fake seat server).
+- `tests/wayland.rs` — a real Wayland client (wayland-client
+  0.31, in the test only) opens windows, checks the frame
+  pixels, keys, stacking, disconnect, and bad-format kill.
 
 ## What is NOT in this slice
 
-- A Wayland client protocol implementation (no xdg-shell,
-  no client windows) — later piece.
-- Window management, a shell, a launcher — later pieces.
-- Multi-output — the modeset picks the first connected
-  connector only.
+- dmabuf (`linux-dmabuf`) — shm buffers only.
+- Pointer / touch input to clients — keyboard only; the
+  pointer and touch resources are accepted but never send
+  events.
+- Multi-window layout — windows are centered and stacked,
+  no tiling, no moving, no resizing (a configure with a
+  size is never sent; the client picks its buffer size).
+- A shell, launcher, or any client UI — no desktop client
+  exists yet; the only proof is the test client.
 - Smithay — see "Backend choice" above; a migration is a later
   piece, and the backend seam is where it lands.
+- Multi-output — the modeset picks the first connected
+  connector only.
 - True sandboxing — the compositor runs with the supervisor's
   privileges; the seat exists so it gets hardware through fds
   instead of opening nodes itself, but that is not a sandbox.

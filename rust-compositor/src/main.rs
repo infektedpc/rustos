@@ -15,13 +15,19 @@
 //!                      display is recorded, not shown) — for
 //!                      dev hosts without DRM
 //!   --frames <n>       exit after N frames (smoke tests)
+//!   --wayland          serve Wayland clients on the default
+//!                      socket ($XDG_RUNTIME_DIR/wayland-0, or
+//!                      /run/wayland-0 when unset)
+//!   --wayland-socket <p>
+//!                      serve Wayland clients on this socket
+//!                      instead of the default
 //!   --help
 
 use rust_compositor::compositor::take_passed_fd;
-use rust_compositor::{Compositor, MockBackend, RealBackend};
+use rust_compositor::{default_socket_path, Compositor, MockBackend, RealBackend};
 
 fn usage() -> ! {
-    eprintln!("usage: rust-compositor [--gpu-fd <n>] [--input-fd <n>] [--seat-socket <path>] [--mock] [--frames <n>]");
+    eprintln!("usage: rust-compositor [--gpu-fd <n>] [--input-fd <n>] [--seat-socket <path>] [--mock] [--frames <n>] [--wayland] [--wayland-socket <path>]");
     std::process::exit(2);
 }
 
@@ -31,6 +37,7 @@ fn main() {
     let mut seat_socket = "/run/seat.sock".to_string();
     let mut mock = false;
     let mut frames: Option<u64> = None;
+    let mut wayland_socket: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -61,6 +68,12 @@ fn main() {
                         .unwrap_or_else(|_| usage()),
                 );
             }
+            "--wayland" => {
+                wayland_socket = Some(default_socket_path());
+            }
+            "--wayland-socket" => {
+                wayland_socket = Some(args.next().unwrap_or_else(|| usage()));
+            }
             "--help" | "-h" => usage(),
             other => {
                 println!("[compositor] Ignoring unknown argument: {other}");
@@ -85,7 +98,13 @@ fn main() {
 
     if mock {
         let backend = MockBackend::default();
-        let mut comp = match Compositor::new(backend, gpu_fd, input_fd, Some(seat_socket)) {
+        let mut comp = match Compositor::new(
+            backend,
+            gpu_fd,
+            input_fd,
+            Some(seat_socket),
+            wayland_socket.clone(),
+        ) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("[compositor] {e}");
@@ -100,7 +119,13 @@ fn main() {
         println!("[compositor] presented {} frame(s)", comp.presented);
     } else {
         let backend = RealBackend::new();
-        let mut comp = match Compositor::new(backend, gpu_fd, input_fd, Some(seat_socket)) {
+        let mut comp = match Compositor::new(
+            backend,
+            gpu_fd,
+            input_fd,
+            Some(seat_socket),
+            wayland_socket.clone(),
+        ) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("[compositor] {e}");

@@ -134,6 +134,7 @@ fn session_change_makes_compositor_rerequest_inputs() {
         None,
         Some(first_input),
         Some(socket_path.clone()),
+        None,
     )
     .unwrap();
     comp.set_frame_interval(Duration::from_millis(0));

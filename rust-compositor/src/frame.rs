@@ -64,19 +64,38 @@ pub struct Rect {
     pub color: Color,
 }
 
-/// One frame: a background plus rectangles in paint order.
+/// A client window's pixels, pasted into the frame at (x, y).
+/// `pixels` is RGBA, row-major, `w * h * 4` bytes — the content of
+/// a Wayland shm buffer after format conversion (see `wayland`).
+/// Images paint over rects (a window covers the desktop chrome
+/// under it) and over earlier images (later windows stack on
+/// top).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// One frame: a background plus rectangles in paint order, plus
+/// client window images pasted on top.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub background: Color,
     pub rects: Vec<Rect>,
+    pub images: Vec<Image>,
 }
 
 impl Frame {
     /// Rasterize to RGBA bytes, row-major, `width * height * 4`
     /// bytes. Rects are clipped to the frame bounds; a rect
-    /// entirely outside the frame paints nothing. The mock backend
+    /// entirely outside the frame paints nothing. Images paint
+    /// after the rects, clipped the same way. The mock backend
     /// uses this; the real backend's shader computes the same
-    /// pixels (background first, rects in order).
+    /// background + rect pixels and [`Self::blit_images_into`]
+    /// pastes the images into the readback buffer before scanout.
     pub fn rasterize(&self, width: u32, height: u32) -> Vec<u8> {
         let mut px = vec![0u8; (width as usize) * (height as usize) * 4];
         for chunk in px.as_chunks_mut::<4>().0 {
@@ -100,7 +119,40 @@ impl Frame {
                 }
             }
         }
+        self.blit_images_into(&mut px, width, height, (width as usize) * 4);
         px
+    }
+
+    /// Paste the frame's images into an existing RGBA buffer of
+    /// `width` x `height` with `stride` bytes per row (the stride
+    /// may exceed `width * 4` — the real backend's readback buffer
+    /// is padded to the wgpu copy alignment). Images are clipped
+    /// to the buffer bounds; a short or missing pixel row is
+    /// skipped, never read past the end. This is the same paint
+    /// [`Self::rasterize`] does, split out so the real backend can
+    /// paste window content over the shader's output.
+    pub fn blit_images_into(&self, px: &mut [u8], width: u32, height: u32, stride: usize) {
+        for image in &self.images {
+            let x0 = image.x.min(width);
+            let y0 = image.y.min(height);
+            let x1 = image.x.saturating_add(image.w).min(width);
+            let y1 = image.y.saturating_add(image.h).min(height);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let sx = (x - image.x) as usize;
+                    let sy = (y - image.y) as usize;
+                    let src = (sy * image.w as usize + sx) * 4;
+                    if src + 4 > image.pixels.len() {
+                        continue;
+                    }
+                    let dst = (y as usize) * stride + (x as usize) * 4;
+                    if dst + 4 > px.len() {
+                        continue;
+                    }
+                    px[dst..dst + 4].copy_from_slice(&image.pixels[src..src + 4]);
+                }
+            }
+        }
     }
 }
 
@@ -136,6 +188,7 @@ pub fn first_frame(width: u32, height: u32) -> Frame {
                 color: palette::HIGHLIGHT,
             },
         ],
+        images: vec![],
     }
 }
 
@@ -153,6 +206,7 @@ mod tests {
         let f = Frame {
             background: Color::rgb(0x2E_2E_2E),
             rects: vec![],
+            images: vec![],
         };
         let px = f.rasterize(4, 2);
         assert_eq!(px.len(), 4 * 2 * 4);
@@ -181,12 +235,89 @@ mod tests {
                     color: Color::rgb(0xFF_00_00),
                 },
             ],
+            images: vec![],
         };
         let px = f.rasterize(4, 2);
         assert_eq!(px_at(&px, 4, 0, 0), [0x00, 0x00, 0x00, 255]);
         assert_eq!(px_at(&px, 4, 1, 0), [0x3E, 0x88, 0xFF, 255]);
         assert_eq!(px_at(&px, 4, 2, 1), [0x3E, 0x88, 0xFF, 255]);
         assert_eq!(px_at(&px, 4, 3, 1), [0x00, 0x00, 0x00, 255]);
+    }
+
+    #[test]
+    fn rasterize_image_over_rect_and_clipped() {
+        // A 2x2 red image at (1, 0) over a black frame with a blue
+        // rect at (0, 0, 2x2): the image wins where they overlap,
+        // the rect shows where it doesn't, and the part of the
+        // image outside the frame never paints.
+        let red = [0xFF, 0x00, 0x00, 0xFF];
+        let mut pixels = Vec::new();
+        for _ in 0..4 {
+            pixels.extend_from_slice(&red);
+        }
+        let f = Frame {
+            background: Color::rgb(0x00_00_00),
+            rects: vec![Rect {
+                x: 0,
+                y: 0,
+                w: 2,
+                h: 2,
+                color: Color::rgb(0x3E_88_FF),
+            }],
+            images: vec![
+                Image {
+                    x: 1,
+                    y: 0,
+                    w: 2,
+                    h: 2,
+                    pixels,
+                },
+                // Entirely outside: paints nothing, never panics.
+                Image {
+                    x: 10,
+                    y: 10,
+                    w: 2,
+                    h: 2,
+                    pixels: vec![0xFF; 16],
+                },
+            ],
+        };
+        let px = f.rasterize(4, 2);
+        assert_eq!(px_at(&px, 4, 0, 0), [0x3E, 0x88, 0xFF, 255]);
+        assert_eq!(px_at(&px, 4, 1, 0), [0xFF, 0x00, 0x00, 255]);
+        assert_eq!(px_at(&px, 4, 2, 1), [0xFF, 0x00, 0x00, 255]);
+        assert_eq!(px_at(&px, 4, 3, 1), [0x00, 0x00, 0x00, 255]);
+    }
+
+    #[test]
+    fn blit_images_into_strided_buffer() {
+        // The real backend's readback rows are padded to the wgpu
+        // copy alignment; the blit must honor the stride instead
+        // of assuming width * 4.
+        let green = [0x00, 0xFF, 0x00, 0xFF];
+        let mut pixels = Vec::new();
+        for _ in 0..4 {
+            pixels.extend_from_slice(&green);
+        }
+        let f = Frame {
+            background: Color::rgb(0x00_00_00),
+            rects: vec![],
+            images: vec![Image {
+                x: 1,
+                y: 1,
+                w: 2,
+                h: 2,
+                pixels,
+            }],
+        };
+        let stride = 4 * 4; // 2 pixels of content, 2 of padding
+        let mut px = vec![0u8; stride * 2];
+        f.blit_images_into(&mut px, 2, 2, stride);
+        // Row 0 untouched; row 1 has the green pixels at x=1.
+        assert_eq!(&px[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&px[stride..stride + 4], &[0, 0, 0, 0]);
+        assert_eq!(&px[stride + 4..stride + 8], green);
+        assert_eq!(&px[stride + 8..stride + 12], &[0, 0, 0, 0]);
     }
 
     #[test]

@@ -366,12 +366,21 @@ impl Backend for RealBackend {
 
         // Map the readback and copy it into the dumb buffer
         // (RGBA -> XRGB, row by row, honoring both pitches).
+        // Window images paste over the shader's output first, so
+        // client content reaches the screen the same way it
+        // reaches the mock backend's rasterizer.
         let slice = readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         device
             .poll(wgpu::PollType::Wait)
             .map_err(|e| format!("wgpu poll failed: {e}"))?;
-        let data = slice.get_mapped_range();
+        let mut data = slice.get_mapped_range_mut();
+        frame.blit_images_into(
+            &mut data,
+            self.width,
+            self.height,
+            self.bytes_per_row as usize,
+        );
         let card = self.card.as_ref().ok_or("real backend not initialized")?;
         let dumb = self.dumb.as_mut().ok_or("real backend not initialized")?;
         // Read the pitch before mapping: the mapping borrows
@@ -433,6 +442,7 @@ mod tests {
                 h: 40,
                 color: palette::ACCENT,
             }],
+            images: vec![],
         };
         let bytes = RealBackend::uniform_bytes(&frame, 1024, 768);
         assert_eq!(bytes.len(), UNIFORM_BYTES);

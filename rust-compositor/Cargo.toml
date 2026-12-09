@@ -32,6 +32,13 @@ rustix = { version = "0.38", features = ["fs", "pipe"] }
 # reuses the supervisor's proven SEQPACKET/SCM_RIGHTS client
 # (`request_device_fd`, `seat_command`) instead of duplicating it.
 rust-init = { path = "../rust-init" }
+# The Wayland server (pure Rust — this is NOT the part of smithay
+# that failed to build; smithay itself is deliberately NOT a
+# dependency). `wayland-protocols` carries the xdg-shell server
+# bindings.
+wayland-server = "0.31"
+wayland-backend = "0.3"
+wayland-protocols = { version = "0.32", features = ["server"] }
 
 [profile.release]
 opt-level = "z"     # Optimize for binary size
@@ -43,3 +50,8 @@ strip = true
 # The switch test's fake seat server speaks the seat protocol
 # over a Unix SEQPACKET socket (rustix "net").
 rustix = { version = "0.38", features = ["fs", "net"] }
+# The Wayland integration test's client: a real Wayland client
+# (wayland-client) speaking xdg-shell (wayland-protocols client
+# bindings) against the compositor's socket.
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
