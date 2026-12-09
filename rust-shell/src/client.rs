@@ -1,5 +1,5 @@
 //! The Wayland client: one xdg_toplevel window on the
-//! compositor's socket, driven by keyboard.
+//! compositor's socket, driven by keyboard and pointer.
 //!
 //! Flow: connect to the compositor's socket, bind the globals
 //! (`wl_compositor`, `wl_shm`, `wl_seat`, `xdg_wm_base`), open a
@@ -8,7 +8,10 @@
 //! from the compositor's keyboard (focus follows the topmost
 //! window, and the launcher is the only window): Up/Down move
 //! the selection, Enter launches the selected service through
-//! the supervisor, Esc quits.
+//! the supervisor, Esc quits. Pointer motion over a row moves
+//! the selection there without launching; a left-button press
+//! on a row selects and launches it, the same as Enter; the
+//! pointer leaving the window clears the hover.
 //!
 //! The event loop waits on the Wayland socket with a 1 s poller
 //! timeout, so the clock ticks even when no input arrives. The
@@ -16,12 +19,6 @@
 //! redraw (the compositor releases the buffer after reading it,
 //! so reuse is safe — the same pattern the compositor's own
 //! test client uses).
-//!
-//! Keyboard-only, deliberately: the compositor never sends
-//! pointer events in this slice (its input reader drops
-//! `EV_REL`/`EV_ABS`), so there is nothing to point with yet.
-//! Pointer support is the next piece, on both sides of the
-//! socket — not faked here.
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -30,7 +27,8 @@ use std::time::Duration;
 
 use polling::{Event, Poller};
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols::xdg::shell::client::{
@@ -47,6 +45,10 @@ pub const KEY_UP: u32 = 111; // evdev KEY_UP 103
 pub const KEY_DOWN: u32 = 116; // evdev KEY_DOWN 108
 pub const KEY_ENTER: u32 = 36; // evdev KEY_ENTER 28
 pub const KEY_ESC: u32 = 9; // evdev KEY_ESC 1
+
+/// The evdev button code for the left mouse button (the
+/// compositor sends Wayland button codes as evdev codes).
+pub const BTN_LEFT: u32 = 0x110;
 
 /// The Wayland socket path when no flag overrides it — the same
 /// default the compositor serves on.
@@ -75,6 +77,8 @@ pub enum ShellEvent {
         ok: bool,
         message: String,
     },
+    /// The pointer left our surface; the hover is cleared.
+    PointerLeft,
     /// Esc was pressed; the shell is quitting.
     Quit,
 }
@@ -109,6 +113,10 @@ struct ShellState {
     xdg_surface: Option<XdgSurface>,
     toplevel: Option<XdgToplevel>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    /// Last known pointer position, surface-local. `None` when
+    /// the pointer is outside the window (the hover is clear).
+    pointer_pos: Option<(f64, f64)>,
     /// The shm pool fd (kept alive while the pool exists).
     pool_fd: Option<OwnedFd>,
     buffer: Option<wl_buffer::WlBuffer>,
@@ -220,6 +228,8 @@ impl ShellState {
             xdg_surface: None,
             toplevel: None,
             keyboard: None,
+            pointer: None,
+            pointer_pos: None,
             pool_fd: None,
             buffer: None,
             configured: false,
@@ -235,6 +245,65 @@ impl ShellState {
 }
 
 // -- Wayland dispatch ----------------------------------------------
+
+impl ShellState {
+    /// Hover at surface-local point (`x`, `y`): when the point
+    /// is over a row, move the selection there (without
+    /// launching). No-op when the point is over no row or the
+    /// row is already selected.
+    fn hover_at(&mut self, x: f64, y: f64) {
+        self.pointer_pos = Some((x, y));
+        let (w, h) = self.window_size;
+        let Some(row) = self.launcher.row_at(x as i32, y as i32, w, h) else {
+            return;
+        };
+        if row != self.launcher.selected {
+            self.launcher.selected = row;
+            self.dirty = true;
+            self.emit(ShellEvent::SelectionChanged(row));
+        }
+    }
+
+    /// Launch the selected service through the supervisor — the
+    /// shared body of Enter and pointer click. Reports the
+    /// result in the status line and as a `Launched` event.
+    fn launch_selected(&mut self) {
+        let Some(name) = self.launcher.selected_name().map(str::to_owned) else {
+            self.launcher.set_status("NOTHING TO LAUNCH");
+            self.dirty = true;
+            return;
+        };
+        match self.supervisor.start(&name) {
+            Ok(()) => {
+                self.launcher
+                    .set_status(format!("STARTED {}", name.to_ascii_uppercase()));
+                // Refresh the states so the row flips to RUNNING.
+                if let Ok(services) = self.supervisor.status() {
+                    let states: Vec<(String, crate::ui::AppState)> = apps_from_status(services)
+                        .into_iter()
+                        .map(|a| (a.name, a.state))
+                        .collect();
+                    self.launcher.set_states(&states);
+                }
+                self.emit(ShellEvent::Launched {
+                    name: name.clone(),
+                    ok: true,
+                    message: String::new(),
+                });
+            }
+            Err(message) => {
+                self.launcher
+                    .set_status(format!("FAILED: {}", message.to_ascii_uppercase()));
+                self.emit(ShellEvent::Launched {
+                    name,
+                    ok: false,
+                    message,
+                });
+            }
+        }
+        self.dirty = true;
+    }
+}
 
 impl Dispatch<wl_registry::WlRegistry, ()> for ShellState {
     fn event(
@@ -352,6 +421,76 @@ impl Dispatch<wl_seat::WlSeat, ()> for ShellState {
                 let keyboard = state.seat.as_ref().unwrap().get_keyboard(qh, ());
                 state.keyboard = Some(keyboard);
             }
+            if caps.contains(wl_seat::Capability::Pointer) {
+                let pointer = state.seat.as_ref().unwrap().get_pointer(qh, ());
+                state.pointer = Some(pointer);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for ShellState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.hover_at(surface_x, surface_y);
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                state.hover_at(surface_x, surface_y);
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_pos = None;
+                state.emit(ShellEvent::PointerLeft);
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: pressed,
+                ..
+            } => {
+                // Left-button press on a row: select it (if it
+                // is not already) and launch it, the same as
+                // Enter. Other buttons and the release do
+                // nothing.
+                let is_press = matches!(
+                    pressed,
+                    wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed)
+                );
+                if !is_press || button != BTN_LEFT {
+                    return;
+                }
+                let Some((x, y)) = state.pointer_pos else {
+                    return;
+                };
+                let (w, h) = state.window_size;
+                let Some(row) = state.launcher.row_at(x as i32, y as i32, w, h) else {
+                    return;
+                };
+                if row != state.launcher.selected {
+                    state.launcher.selected = row;
+                    state.emit(ShellEvent::SelectionChanged(row));
+                }
+                state.launch_selected();
+            }
+            // Axis (wheel): the launcher has nothing scrollable,
+            // so wheel events are ignored. Frame/axis-source/
+            // axis-stop/axis-discrete carry no information the
+            // shell needs.
+            _ => {}
         }
     }
 }
@@ -399,45 +538,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ShellState {
                         state.emit(ShellEvent::SelectionChanged(state.launcher.selected));
                     }
                     KEY_ENTER => {
-                        let Some(name) = state.launcher.selected_name().map(str::to_owned) else {
-                            state.launcher.set_status("NOTHING TO LAUNCH");
-                            state.dirty = true;
-                            return;
-                        };
-                        match state.supervisor.start(&name) {
-                            Ok(()) => {
-                                state
-                                    .launcher
-                                    .set_status(format!("STARTED {}", name.to_ascii_uppercase()));
-                                // Refresh the states so the row
-                                // flips to RUNNING.
-                                if let Ok(services) = state.supervisor.status() {
-                                    let states: Vec<(String, crate::ui::AppState)> =
-                                        apps_from_status(services)
-                                            .into_iter()
-                                            .map(|a| (a.name, a.state))
-                                            .collect();
-                                    state.launcher.set_states(&states);
-                                }
-                                state.emit(ShellEvent::Launched {
-                                    name: name.clone(),
-                                    ok: true,
-                                    message: String::new(),
-                                });
-                            }
-                            Err(message) => {
-                                state.launcher.set_status(format!(
-                                    "FAILED: {}",
-                                    message.to_ascii_uppercase()
-                                ));
-                                state.emit(ShellEvent::Launched {
-                                    name,
-                                    ok: false,
-                                    message,
-                                });
-                            }
-                        }
-                        state.dirty = true;
+                        state.launch_selected();
                     }
                     KEY_ESC => {
                         state.quit = true;

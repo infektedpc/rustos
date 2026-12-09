@@ -43,13 +43,22 @@ The clock is UTC, not local time: the initramfs has no
 timezone database, and a clock that is honest about being UTC
 beats one that guesses wrong.
 
-## Keys
+## Keys and pointer
 
 | Key | Action |
 |-----|--------|
 | Up / Down | Move the selection (wraps at the ends; holding the key repeats) |
 | Enter | Launch the selected service (`Start` to the supervisor) |
 | Esc | Quit |
+
+| Pointer | Action |
+|---------|--------|
+| Hover over a row | Move the selection there (no launch) |
+| Left-click a row | Select it and launch it, the same as Enter |
+| Leave the window | Clear the hover (the selection stays where the pointer left it) |
+
+Wheel events are ignored — the launcher has nothing
+scrollable.
 
 Enter reports the result in the status line: `STARTED <NAME>`
 on success (the row flips to `RUNNING` after a fresh status
@@ -63,17 +72,14 @@ itself and never pretends a launch worked.
 One shm buffer (`WlShm`, `Argb8888`) on a memfd, rewritten in
 place on every redraw and re-committed; the compositor releases
 the buffer after reading it, so a single buffer is safe. The
-shell redraws on key/launch changes and once a second for the
+shell redraws on key/pointer/launch changes and once a second for the
 clock (the event loop waits on the Wayland socket with a 1 s
 poller timeout).
 
 ## What is NOT in this slice
 
-- **Pointer input.** Keyboard only: the compositor never sends
-  pointer events in this slice (its input reader drops
-  `EV_REL`/`EV_ABS`), so there is nothing to point with yet.
-  Pointer support is the next piece, on both sides of the
-  socket — it is not faked here.
+- **Touch, drag, or multi-pointer.** Pointer only: hover,
+  left-click, wheel ignored.
 - **dmabuf.** The compositor is shm-only; the shell draws shm.
 - **A full app store, settings, or multi-monitor support.**
   Later pieces.

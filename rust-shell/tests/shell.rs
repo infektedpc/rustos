@@ -40,6 +40,15 @@ fn key_bytes(code: u16, value: i32) -> [u8; 24] {
     b
 }
 
+/// Any evdev event: `ty` 2 = EV_REL, 3 = EV_ABS.
+fn event_bytes(ty: u16, code: u16, value: i32) -> [u8; 24] {
+    let mut b = [0u8; 24];
+    b[16..18].copy_from_slice(&ty.to_ne_bytes());
+    b[18..20].copy_from_slice(&code.to_ne_bytes());
+    b[20..24].copy_from_slice(&value.to_ne_bytes());
+    b
+}
+
 fn config(name: &str) -> ServiceConfig {
     ServiceConfig {
         name: name.to_string(),
@@ -258,6 +267,124 @@ fn shell_window_shows_navigates_and_launches() {
     );
 
     // KEY_ESC (evdev 1): the shell quits cleanly.
+    rustix::io::write(&input_writer, &key_bytes(1, 1)).unwrap();
+    rustix::io::write(&input_writer, &key_bytes(1, 0)).unwrap();
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, ShellEvent::Quit)
+    })
+    .expect("shell never quit on Esc");
+    let done = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("shell thread never returned");
+    assert!(done.is_ok(), "shell run failed: {done:?}");
+
+    sup_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    sup_handle.join().unwrap();
+    let _ = std::fs::remove_file(&wl_socket);
+    let _ = std::fs::remove_file(&sup_socket);
+}
+
+#[test]
+fn shell_pointer_hover_click_leave_and_keyboard() {
+    let _guard = lock();
+    let tag = "pointer";
+    let (sup_socket, sup_stop, sup_handle) = run_supervisor(tag);
+    let wl_socket = format!("/tmp/rust-shell-it-wl-{tag}-{}.sock", std::process::id());
+    let (mut comp, input_writer) = make_compositor(&wl_socket);
+
+    let (ev_tx, ev_rx) = channel::<ShellEvent>();
+    let (done_tx, done_rx) = channel::<Result<(), String>>();
+    let opts = ShellOptions {
+        wayland_socket: wl_socket.clone(),
+        supervisor_socket: sup_socket.clone(),
+        manifest: None,
+        width: 640,
+        height: 400,
+    };
+    std::thread::spawn(move || {
+        let r = run(opts, Some(ev_tx));
+        let _ = done_tx.send(r);
+    });
+
+    // The window appears: row 0 (the selected row) is blue.
+    let shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 512, 184 + 64 + 18) == BLUE)
+            .unwrap_or(false)
+    });
+    assert!(shown, "launcher window never appeared in the frame");
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, ShellEvent::Entered)
+    })
+    .expect("shell never got keyboard enter");
+
+    // The pointer starts at the output center (512, 384) —
+    // surface-local (320, 200), over no row — so no selection
+    // change yet. Move it up 78 px to row 1's center
+    // (global y 306, local y 122): hover selects row 1, and
+    // the blue row moves with it.
+    rustix::io::write(&input_writer, &event_bytes(2, 1, -78)).unwrap(); // REL_Y
+    let moved = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, ShellEvent::SelectionChanged(1))
+    });
+    assert_eq!(
+        moved,
+        Some(ShellEvent::SelectionChanged(1)),
+        "hover did not move the selection"
+    );
+    let repainted = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| {
+                px_at(&px, 1024, 512, 184 + 64 + 18) == DARK
+                    && px_at(&px, 1024, 512, 184 + 104 + 18) == BLUE
+            })
+            .unwrap_or(false)
+    });
+    assert!(repainted, "the blue row did not move after hover");
+
+    // Left-button press + release on row 1: "quiet" really
+    // starts in the supervisor, the same as Enter.
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 1)).unwrap(); // BTN_LEFT
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 0)).unwrap();
+    let launched = wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, ShellEvent::Launched { name, ok: true, .. } if name == "quiet"),
+    );
+    assert!(
+        launched.is_some(),
+        "click did not launch the hovered service"
+    );
+    let client = SupervisorClient::new(&sup_socket);
+    let services = client.status().expect("status after click launch");
+    let quiet = services.iter().find(|s| s.name == "quiet").unwrap();
+    assert_eq!(
+        quiet.state,
+        rust_init::protocol::ServiceState::Running,
+        "supervisor does not report the clicked service running"
+    );
+
+    // Move the pointer 200 px up (global y 106, above the
+    // window's top at 184): the hover clears.
+    rustix::io::write(&input_writer, &event_bytes(2, 1, -200)).unwrap(); // REL_Y
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, ShellEvent::PointerLeft)
+    })
+    .expect("shell never reported the pointer leaving");
+
+    // Keyboard still works after the pointer: Down wraps the
+    // selection from row 1 to row 0, then Esc quits.
+    rustix::io::write(&input_writer, &key_bytes(108, 1)).unwrap();
+    rustix::io::write(&input_writer, &key_bytes(108, 0)).unwrap();
+    let moved = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, ShellEvent::SelectionChanged(0))
+    });
+    assert_eq!(
+        moved,
+        Some(ShellEvent::SelectionChanged(0)),
+        "keyboard Down did not work after the pointer"
+    );
     rustix::io::write(&input_writer, &key_bytes(1, 1)).unwrap();
     rustix::io::write(&input_writer, &key_bytes(1, 0)).unwrap();
     wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {

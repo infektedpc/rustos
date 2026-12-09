@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use rust_compositor::{Compositor, MockBackend};
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-    wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+    wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols::xdg::shell::client::{
@@ -44,7 +44,7 @@ enum ClientCmd {
 }
 
 /// Events the client thread reports back.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 enum ClientEvent {
     Ready,
     Committed { title: String },
@@ -52,6 +52,11 @@ enum ClientEvent {
     Entered,
     Left,
     Key { code: u32, state: u32 },
+    PointerEntered { x: f64, y: f64 },
+    PointerLeft,
+    PointerMotion { x: f64, y: f64 },
+    PointerButton { button: u32, state: u32 },
+    PointerAxis { vertical: bool, value: f64 },
     Error(String),
 }
 
@@ -64,6 +69,7 @@ struct ClientState {
     xdg_surface: Option<XdgSurface>,
     toplevel: Option<XdgToplevel>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
     /// The pool fd is kept alive while the pool exists.
     pool_fd: Option<OwnedFd>,
     /// A window waiting for its first configure.
@@ -227,6 +233,72 @@ impl Dispatch<wl_seat::WlSeat, ()> for ClientState {
                 let keyboard = state.seat.as_ref().unwrap().get_keyboard(qh, ());
                 state.keyboard = Some(keyboard);
             }
+            if caps.contains(wl_seat::Capability::Pointer) {
+                let pointer = state.seat.as_ref().unwrap().get_pointer(qh, ());
+                state.pointer = Some(pointer);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for ClientState {
+    fn event(
+        state: &mut Self,
+        _proxy: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                let _ = state.ev_tx.send(ClientEvent::PointerEntered {
+                    x: surface_x,
+                    y: surface_y,
+                });
+            }
+            wl_pointer::Event::Leave { .. } => {
+                let _ = state.ev_tx.send(ClientEvent::PointerLeft);
+            }
+            wl_pointer::Event::Motion {
+                surface_x,
+                surface_y,
+                ..
+            } => {
+                let _ = state.ev_tx.send(ClientEvent::PointerMotion {
+                    x: surface_x,
+                    y: surface_y,
+                });
+            }
+            wl_pointer::Event::Button {
+                button,
+                state: pressed,
+                ..
+            } => {
+                let state_num = match pressed {
+                    wayland_client::WEnum::Value(wl_pointer::ButtonState::Released) => 0,
+                    wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed) => 1,
+                    _ => 99,
+                };
+                let _ = state.ev_tx.send(ClientEvent::PointerButton {
+                    button,
+                    state: state_num,
+                });
+            }
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                let vertical = matches!(
+                    axis,
+                    wayland_client::WEnum::Value(wl_pointer::Axis::VerticalScroll)
+                );
+                let _ = state
+                    .ev_tx
+                    .send(ClientEvent::PointerAxis { vertical, value });
+            }
+            _ => {}
         }
     }
 }
@@ -372,6 +444,7 @@ fn spawn_client(socket_path: &str) -> (Sender<ClientCmd>, Receiver<ClientEvent>)
             xdg_surface: None,
             toplevel: None,
             keyboard: None,
+            pointer: None,
             pool_fd: None,
             pending_open: None,
             ev_tx: ev_tx.clone(),
@@ -572,6 +645,15 @@ fn key_bytes(code: u16, value: i32) -> [u8; 24] {
     b
 }
 
+/// Any evdev event: `ty` 2 = EV_REL, 3 = EV_ABS.
+fn event_bytes(ty: u16, code: u16, value: i32) -> [u8; 24] {
+    let mut b = [0u8; 24];
+    b[16..18].copy_from_slice(&ty.to_ne_bytes());
+    b[18..20].copy_from_slice(&code.to_ne_bytes());
+    b[20..24].copy_from_slice(&value.to_ne_bytes());
+    b
+}
+
 fn make_compositor(socket_path: &str) -> (Compositor<MockBackend>, OwnedFd) {
     let (reader, writer) = rustix::pipe::pipe().unwrap();
     let mut comp = Compositor::new(
@@ -724,6 +806,133 @@ fn wayland_two_windows_stack_and_disconnect() {
             .unwrap_or(false)
     });
     assert!(none, "windows did not all leave the frame");
+}
+
+#[test]
+fn wayland_pointer_motion_button_and_axis() {
+    let socket_path = format!(
+        "/tmp/rust-compositor-wayland-ptr-{}.sock",
+        std::process::id()
+    );
+    let (mut comp, input_writer) = make_compositor(&socket_path);
+    let (cmd_tx, ev_rx) = spawn_client(&socket_path);
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, ClientEvent::Ready)
+    })
+    .expect("client never became ready");
+
+    // A 200x100 window, centered at (412, 334). The pointer
+    // starts at the output center (512, 384) — inside the
+    // window at surface-local (100, 50).
+    cmd_tx
+        .send(ClientCmd::Open {
+            title: "ptr".to_string(),
+            width: 200,
+            height: 100,
+            pixels: solid_argb(200, 100, 0x00, 0x00, 0xFF),
+        })
+        .unwrap();
+    let shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 512, 384) == [0xFF, 0x00, 0x00, 0xFF])
+            .unwrap_or(false)
+    });
+    assert!(shown, "window never appeared in the frame");
+
+    // Enter arrives with surface-local coordinates once the
+    // window maps under the pointer.
+    let entered = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, ClientEvent::PointerEntered { .. })
+    })
+    .expect("client never got pointer enter");
+    assert_eq!(entered, ClientEvent::PointerEntered { x: 100.0, y: 50.0 });
+
+    // Relative motion: +10 x, -20 y moves the pointer to
+    // surface-local (110, 30).
+    rustix::io::write(&input_writer, &event_bytes(2, 0, 10)).unwrap(); // REL_X
+    rustix::io::write(&input_writer, &event_bytes(2, 1, -20)).unwrap(); // REL_Y
+    let moved = wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, ClientEvent::PointerMotion { x, y } if *x == 110.0 && *y == 30.0),
+    );
+    assert_eq!(
+        moved,
+        Some(ClientEvent::PointerMotion { x: 110.0, y: 30.0 }),
+        "relative motion did not reach the client"
+    );
+
+    // Absolute position: (450, 400) global is (38, 66) local.
+    rustix::io::write(&input_writer, &event_bytes(3, 0, 450)).unwrap(); // ABS_X
+    rustix::io::write(&input_writer, &event_bytes(3, 1, 400)).unwrap(); // ABS_Y
+    let moved = wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, ClientEvent::PointerMotion { x, y } if *x == 38.0 && *y == 66.0),
+    );
+    assert_eq!(
+        moved,
+        Some(ClientEvent::PointerMotion { x: 38.0, y: 66.0 }),
+        "absolute position did not reach the client"
+    );
+
+    // Left-button press + release (evdev BTN_LEFT 0x110).
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 1)).unwrap();
+    let pressed = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, ClientEvent::PointerButton { .. })
+    })
+    .expect("no pointer button event reached the client");
+    assert_eq!(
+        pressed,
+        ClientEvent::PointerButton {
+            button: 0x110,
+            state: 1
+        }
+    );
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 0)).unwrap();
+    let released = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(
+            e,
+            ClientEvent::PointerButton {
+                button: 0x110,
+                state: 0
+            }
+        )
+    });
+    assert_eq!(
+        released,
+        Some(ClientEvent::PointerButton {
+            button: 0x110,
+            state: 0
+        }),
+        "button release did not reach the client"
+    );
+
+    // Wheel: one step up is a vertical axis of -10 units.
+    rustix::io::write(&input_writer, &event_bytes(2, 8, -1)).unwrap(); // REL_WHEEL
+    let axis = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, ClientEvent::PointerAxis { .. })
+    })
+    .expect("no pointer axis event reached the client");
+    assert_eq!(
+        axis,
+        ClientEvent::PointerAxis {
+            vertical: true,
+            value: -10.0
+        }
+    );
+
+    // Motion off the window (REL_X -600 clamps x to 0, outside
+    // the window's 412..612 range) sends leave.
+    rustix::io::write(&input_writer, &event_bytes(2, 0, -600)).unwrap();
+    let left = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, ClientEvent::PointerLeft)
+    });
+    assert!(left.is_some(), "pointer leave never arrived");
+
+    cmd_tx.send(ClientCmd::Disconnect).unwrap();
 }
 
 #[test]

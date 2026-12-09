@@ -3,9 +3,9 @@
 //! A minimal Wayland client: it opens one `xdg_toplevel` window
 //! on the compositor's socket and draws a launcher — the services
 //! the supervisor runs, plus a clock and a status line. Keyboard
-//! only (Up/Down to select, Enter to launch, Esc to quit): the
-//! compositor never sends pointer events in this slice, so there
-//! is nothing to point with yet.
+//! (Up/Down to select, Enter to launch, Esc to quit) and pointer
+//! (hover a row to select it, left-click to launch, leaving the
+//! window clears the hover).
 //!
 //! Launching is real: Enter sends `Start` to the supervisor over
 //! the initctl control socket, and the row flips to RUNNING when

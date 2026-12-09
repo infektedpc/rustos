@@ -31,6 +31,6 @@ pub use backend_mock::MockBackend;
 pub use backend_real::RealBackend;
 pub use compositor::Compositor;
 pub use frame::{first_frame, Color, Frame, Image, Rect};
-pub use input::{InputEvent, InputReader, KeyEvent, KeyState};
+pub use input::{InputBatch, InputEvent, InputReader, KeyEvent, KeyState, PointerEvent};
 pub use seat::SeatLink;
 pub use wayland::{default_socket_path, WaylandServer};

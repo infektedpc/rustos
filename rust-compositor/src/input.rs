@@ -1,12 +1,19 @@
-//! evdev input: reading key events off the passed input fd.
+//! evdev input: reading key and pointer events off the passed
+//! input fd.
 //!
 //! The seat hands the compositor an `/dev/input/event*` node; the
 //! kernel speaks `struct input_event` on it (24 bytes on 64-bit:
 //! `timeval` + `type: u16` + `code: u16` + `value: i32`). This
 //! module parses those bytes directly — no libinput dependency
 //! (libinput is not installed on the build host, and the parser is
-//! twenty lines). Only `EV_KEY` events become [`KeyEvent`]s;
-//! everything else (`EV_SYN`, `EV_REL`, ...) is read and dropped.
+//! twenty lines).
+//!
+//! `EV_KEY` events become [`KeyEvent`]s — except the mouse
+//! buttons (`BTN_LEFT`..`BTN_TASK`, codes `0x110..=0x117`),
+//! which become [`PointerEvent::Button`]s. `EV_REL` (relative
+//! motion, wheel) and `EV_ABS` (absolute position) become
+//! [`PointerEvent`]s. `EV_SYN` and anything else is read and
+//! dropped.
 //!
 //! The fd is set non-blocking: the frame loop drains whatever is
 //! available and moves on. A read error other than `WouldBlock`
@@ -56,6 +63,101 @@ pub fn parse_events(buf: &[u8]) -> (Vec<InputEvent>, usize) {
 
 /// evdev `EV_KEY`.
 pub const EV_KEY: u16 = 1;
+/// evdev `EV_REL`.
+pub const EV_REL: u16 = 2;
+/// evdev `EV_ABS`.
+pub const EV_ABS: u16 = 3;
+
+/// `EV_REL` code: relative X motion.
+pub const REL_X: u16 = 0;
+/// `EV_REL` code: relative Y motion.
+pub const REL_Y: u16 = 1;
+/// `EV_REL` code: horizontal wheel.
+pub const REL_HWHEEL: u16 = 6;
+/// `EV_REL` code: vertical wheel.
+pub const REL_WHEEL: u16 = 8;
+
+/// `EV_ABS` code: absolute X position.
+pub const ABS_X: u16 = 0;
+/// `EV_ABS` code: absolute Y position.
+pub const ABS_Y: u16 = 1;
+
+/// Mouse buttons are `EV_KEY` codes `0x110..=0x117`
+/// (`BTN_LEFT`..`BTN_TASK`, from `linux/input-event-codes.h`).
+/// They classify as pointer buttons, never keyboard keys.
+pub const BTN_LEFT: u16 = 0x110;
+pub const BTN_RIGHT: u16 = 0x111;
+pub const BTN_MIDDLE: u16 = 0x112;
+
+/// True when an `EV_KEY` code is a pointer button rather than a
+/// keyboard key.
+pub fn is_pointer_button(code: u16) -> bool {
+    (0x110..=0x117).contains(&code)
+}
+
+/// One pointer event, classified from an [`InputEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerEvent {
+    /// Relative motion: `dx` / `dy` in device units. `EV_REL`
+    /// sends one axis per event, so the other component is 0.
+    Relative { dx: i32, dy: i32 },
+    /// Absolute position set: `ABS_X` (0) or `ABS_Y` (1) and its
+    /// raw value. The value is taken as an output coordinate
+    /// directly (clamped by the consumer) — there is no absinfo
+    /// scaling in this slice, so a device whose axes do not
+    /// already span the output would need one (a later piece).
+    Absolute { axis: u16, value: i32 },
+    /// Button press/release: evdev button code (`BTN_LEFT`,
+    /// ...), pressed?
+    Button { code: u16, pressed: bool },
+    /// Wheel: `REL_WHEEL` (8, vertical) or `REL_HWHEEL` (6,
+    /// horizontal), in discrete steps (negative = up/left).
+    Axis { axis: u16, steps: i32 },
+}
+
+impl PointerEvent {
+    /// Classify an [`InputEvent`]: `Some` for `EV_REL`,
+    /// `EV_ABS`, and the `EV_KEY` button codes; `None` for
+    /// anything else (keys, `EV_SYN`, unknown axes).
+    pub fn from_event(ev: InputEvent) -> Option<Self> {
+        match ev.ty {
+            EV_REL => match ev.code {
+                REL_X => Some(Self::Relative {
+                    dx: ev.value,
+                    dy: 0,
+                }),
+                REL_Y => Some(Self::Relative {
+                    dx: 0,
+                    dy: ev.value,
+                }),
+                REL_WHEEL | REL_HWHEEL => Some(Self::Axis {
+                    axis: ev.code,
+                    steps: ev.value,
+                }),
+                _ => None,
+            },
+            EV_ABS => match ev.code {
+                ABS_X | ABS_Y => Some(Self::Absolute {
+                    axis: ev.code,
+                    value: ev.value,
+                }),
+                _ => None,
+            },
+            EV_KEY if is_pointer_button(ev.code) => match ev.value {
+                0 => Some(Self::Button {
+                    code: ev.code,
+                    pressed: false,
+                }),
+                1 => Some(Self::Button {
+                    code: ev.code,
+                    pressed: true,
+                }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
 
 /// A key press / release / autorepeat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,10 +175,11 @@ pub enum KeyState {
 }
 
 impl KeyEvent {
-    /// Classify an [`InputEvent`]: `Some` for `EV_KEY`, `None` for
-    /// anything else.
+    /// Classify an [`InputEvent`]: `Some` for `EV_KEY`, `None`
+    /// for anything else — including the mouse button codes,
+    /// which are pointer buttons, not keys.
     pub fn from_event(ev: InputEvent) -> Option<Self> {
-        if ev.ty != EV_KEY {
+        if ev.ty != EV_KEY || is_pointer_button(ev.code) {
             return None;
         }
         let state = match ev.value {
@@ -171,11 +274,21 @@ pub fn key_name(code: u16) -> String {
     name.to_string()
 }
 
+/// What one drain of the input fd produced, split by kind:
+/// keyboard keys and pointer events, in arrival order within
+/// each list.
+#[derive(Debug, Default)]
+pub struct InputBatch {
+    pub keys: Vec<KeyEvent>,
+    pub pointer: Vec<PointerEvent>,
+}
+
 /// What a drain of the input fd produced.
 #[derive(Debug)]
 pub enum Drain {
-    /// Key events read this drain (possibly empty).
-    Events(Vec<KeyEvent>),
+    /// Key and pointer events read this drain (either list may
+    /// be empty, but not both).
+    Events(InputBatch),
     /// Nothing available right now (`WouldBlock`).
     Empty,
     /// The fd reached EOF (a regular file or pipe whose writer
@@ -216,23 +329,24 @@ impl InputReader {
         &self.fd
     }
 
-    /// Read whatever is available and return the key events in
-    /// it. Reads until `WouldBlock`; a partial event at the end
-    /// of a read is kept for the next drain. Keys that arrived
-    /// before an EOF are delivered before the EOF is reported.
+    /// Read whatever is available and return the key and pointer
+    /// events in it. Reads until `WouldBlock`; a partial event at
+    /// the end of a read is kept for the next drain. Keys and
+    /// pointer events that arrived before an EOF are delivered
+    /// before the EOF is reported.
     pub fn drain(&mut self) -> Drain {
         if self.eof {
             return Drain::Eof;
         }
-        let mut keys = Vec::new();
+        let mut batch = InputBatch::default();
         loop {
             match rustix::io::read(&self.fd, &mut self.buf) {
                 Ok(0) => {
                     self.eof = true;
-                    return if keys.is_empty() {
+                    return if batch.keys.is_empty() && batch.pointer.is_empty() {
                         Drain::Eof
                     } else {
-                        Drain::Events(keys)
+                        Drain::Events(batch)
                     };
                 }
                 Ok(n) => {
@@ -241,15 +355,18 @@ impl InputReader {
                     self.pending.drain(..self.pending.len() - leftover);
                     for ev in events {
                         if let Some(key) = KeyEvent::from_event(ev) {
-                            keys.push(key);
+                            batch.keys.push(key);
+                        }
+                        if let Some(pointer) = PointerEvent::from_event(ev) {
+                            batch.pointer.push(pointer);
                         }
                     }
                 }
                 Err(e) if e == rustix::io::Errno::AGAIN => {
-                    return if keys.is_empty() {
+                    return if batch.keys.is_empty() && batch.pointer.is_empty() {
                         Drain::Empty
                     } else {
-                        Drain::Events(keys)
+                        Drain::Events(batch)
                     };
                 }
                 Err(e) => return Drain::Revoked(e.to_string()),
@@ -277,7 +394,7 @@ mod tests {
         buf.extend_from_slice(&event_bytes(EV_KEY, 30, 1)); // KEY_A press
         buf.extend_from_slice(&event_bytes(0, 0, 0)); // EV_SYN
         buf.extend_from_slice(&event_bytes(EV_KEY, 30, 0)); // KEY_A release
-        buf.extend_from_slice(&event_bytes(2, 0, 5)); // EV_REL, ignored
+        buf.extend_from_slice(&event_bytes(EV_REL, REL_X, 5)); // REL_X +5
         let (events, leftover) = parse_events(&buf);
         assert_eq!(leftover, 0);
         assert_eq!(events.len(), 4);
@@ -299,6 +416,157 @@ mod tests {
             ]
         );
         assert_eq!(keys[0].name(), "KEY_A");
+        // The REL event is a pointer event, not a key.
+        let pointer: Vec<_> = events
+            .iter()
+            .filter_map(|e| PointerEvent::from_event(*e))
+            .collect();
+        assert_eq!(pointer, vec![PointerEvent::Relative { dx: 5, dy: 0 }]);
+    }
+
+    #[test]
+    fn parse_pointer_events() {
+        // Relative motion, both axes (one event per axis).
+        assert_eq!(
+            PointerEvent::from_event(InputEvent {
+                ty: EV_REL,
+                code: REL_X,
+                value: -3
+            }),
+            Some(PointerEvent::Relative { dx: -3, dy: 0 })
+        );
+        assert_eq!(
+            PointerEvent::from_event(InputEvent {
+                ty: EV_REL,
+                code: REL_Y,
+                value: 7
+            }),
+            Some(PointerEvent::Relative { dx: 0, dy: 7 })
+        );
+        // Absolute position.
+        assert_eq!(
+            PointerEvent::from_event(InputEvent {
+                ty: EV_ABS,
+                code: ABS_X,
+                value: 300
+            }),
+            Some(PointerEvent::Absolute {
+                axis: ABS_X,
+                value: 300
+            })
+        );
+        assert_eq!(
+            PointerEvent::from_event(InputEvent {
+                ty: EV_ABS,
+                code: ABS_Y,
+                value: 200
+            }),
+            Some(PointerEvent::Absolute {
+                axis: ABS_Y,
+                value: 200
+            })
+        );
+        // Wheel (vertical and horizontal).
+        assert_eq!(
+            PointerEvent::from_event(InputEvent {
+                ty: EV_REL,
+                code: REL_WHEEL,
+                value: -1
+            }),
+            Some(PointerEvent::Axis {
+                axis: REL_WHEEL,
+                steps: -1
+            })
+        );
+        assert_eq!(
+            PointerEvent::from_event(InputEvent {
+                ty: EV_REL,
+                code: REL_HWHEEL,
+                value: 2
+            }),
+            Some(PointerEvent::Axis {
+                axis: REL_HWHEEL,
+                steps: 2
+            })
+        );
+        // Mouse buttons are pointer events, never keys.
+        assert_eq!(
+            PointerEvent::from_event(InputEvent {
+                ty: EV_KEY,
+                code: BTN_LEFT,
+                value: 1
+            }),
+            Some(PointerEvent::Button {
+                code: BTN_LEFT,
+                pressed: true
+            })
+        );
+        assert_eq!(
+            PointerEvent::from_event(InputEvent {
+                ty: EV_KEY,
+                code: BTN_LEFT,
+                value: 0
+            }),
+            Some(PointerEvent::Button {
+                code: BTN_LEFT,
+                pressed: false
+            })
+        );
+        assert_eq!(
+            KeyEvent::from_event(InputEvent {
+                ty: EV_KEY,
+                code: BTN_LEFT,
+                value: 1
+            }),
+            None
+        );
+        assert!(is_pointer_button(BTN_LEFT));
+        assert!(is_pointer_button(0x117));
+        assert!(!is_pointer_button(30));
+        // Unknown axes and SYN classify as neither.
+        assert_eq!(
+            PointerEvent::from_event(InputEvent {
+                ty: EV_REL,
+                code: 2,
+                value: 1
+            }),
+            None
+        );
+        assert_eq!(
+            PointerEvent::from_event(InputEvent {
+                ty: 0,
+                code: 0,
+                value: 0
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn drain_splits_keys_and_pointer() {
+        let (reader, writer) = rustix::pipe::pipe().unwrap();
+        let mut r = InputReader::new(reader).unwrap();
+        rustix::io::write(&writer, &event_bytes(EV_KEY, 30, 1)).unwrap(); // KEY_A
+        rustix::io::write(&writer, &event_bytes(EV_REL, REL_Y, -4)).unwrap();
+        rustix::io::write(&writer, &event_bytes(EV_KEY, BTN_LEFT, 1)).unwrap();
+        match r.drain() {
+            Drain::Events(batch) => {
+                assert_eq!(batch.keys.len(), 1);
+                assert_eq!(batch.keys[0].code, 30);
+                assert_eq!(
+                    batch.pointer,
+                    vec![
+                        PointerEvent::Relative { dx: 0, dy: -4 },
+                        PointerEvent::Button {
+                            code: BTN_LEFT,
+                            pressed: true
+                        },
+                    ]
+                );
+            }
+            other => panic!("expected events, got {other:?}"),
+        }
+        drop(writer);
     }
 
     #[test]
@@ -320,10 +588,11 @@ mod tests {
         // Feed one key press through the pipe.
         rustix::io::write(&writer, &event_bytes(EV_KEY, 57, 1)).unwrap(); // KEY_SPACE
         match r.drain() {
-            Drain::Events(keys) => {
-                assert_eq!(keys.len(), 1);
-                assert_eq!(keys[0].name(), "KEY_SPACE");
-                assert_eq!(keys[0].state, KeyState::Pressed);
+            Drain::Events(batch) => {
+                assert_eq!(batch.keys.len(), 1);
+                assert_eq!(batch.keys[0].name(), "KEY_SPACE");
+                assert_eq!(batch.keys[0].state, KeyState::Pressed);
+                assert!(batch.pointer.is_empty());
             }
             other => panic!("expected events, got {other:?}"),
         }

@@ -194,6 +194,11 @@ impl WindowManager {
         }
     }
 
+    /// The output size (the pointer position clamps to it).
+    pub fn output_size(&self) -> (u32, u32) {
+        self.output_size
+    }
+
     /// Center a window on the output at its buffer size, clipped
     /// to the origin when the window is larger than the output.
     fn place(window: &mut Window, output_size: (u32, u32)) {
@@ -268,6 +273,22 @@ impl WindowManager {
     /// The focused window: the topmost mapped one, if any.
     pub fn focused(&self) -> Option<&Window> {
         self.windows.iter().rev().find(|w| w.mapped)
+    }
+
+    /// The topmost mapped window containing output point
+    /// (`x`, `y`), if any. Coordinates are output-global; a
+    /// window's placed rect is clipped at the origin the same
+    /// way [`Self::images`] clips it (a window larger than the
+    /// output starts at 0), so the hit test and the pixels
+    /// agree. The right/bottom edges are exclusive.
+    pub fn window_at(&self, x: f64, y: f64) -> Option<&Window> {
+        self.windows.iter().rev().find(|w| {
+            w.mapped
+                && x >= w.x.max(0) as f64
+                && x < (w.x.max(0) as u32 + w.width) as f64
+                && y >= w.y.max(0) as f64
+                && y < (w.y.max(0) as u32 + w.height) as f64
+        })
     }
 
     /// All mapped windows' pixels, in stacking order, for the

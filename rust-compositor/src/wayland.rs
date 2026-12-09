@@ -15,13 +15,18 @@
 //! - Keyboard focus when its toplevel is the topmost mapped
 //!   window: `wl_keyboard.enter` on focus, `key` events for every
 //!   evdev key the compositor reads, `leave` when focus moves.
+//! - Pointer focus when its toplevel is the topmost mapped
+//!   window under the pointer: `wl_pointer.enter` / `leave` /
+//!   `motion` / `button` / `axis` from the evdev `EV_REL` /
+//!   `EV_ABS` / button events the compositor reads. The pointer
+//!   starts at the output center; relative motion accumulates,
+//!   absolute position sets it, both clamped to the output.
 //! - Frame callbacks: `wl_callback.done` fires after the frame
 //!   the commit landed in is presented.
 //!
-//! What it does NOT get (later pieces, stated plainly): pointer
-//! input (`wl_pointer` resources are accepted but never send
-//! events), dmabuf, popups, window move/resize, multi-window
-//! layout, or a shell UI. The keymap sent to keyboards is minimal
+//! What it does NOT get (later pieces, stated plainly): dmabuf,
+//! popups, window move/resize, multi-window layout, touch, drag,
+//! or multi-pointer. The keymap sent to keyboards is minimal
 //! (base symbols only — see `KEYMAP`).
 
 use std::collections::{HashMap, HashSet};
@@ -40,7 +45,7 @@ use wayland_server::protocol::wl_buffer::WlBuffer;
 use wayland_server::protocol::wl_callback::WlCallback;
 use wayland_server::protocol::wl_compositor::{self, WlCompositor};
 use wayland_server::protocol::wl_keyboard::{self, WlKeyboard};
-use wayland_server::protocol::wl_pointer::WlPointer;
+use wayland_server::protocol::wl_pointer::{self, WlPointer};
 use wayland_server::protocol::wl_region::WlRegion;
 use wayland_server::protocol::wl_seat::{self, WlSeat};
 use wayland_server::protocol::wl_shm::{self, WlShm};
@@ -53,7 +58,7 @@ use wayland_server::{
 };
 
 use crate::frame::Frame;
-use crate::input::{KeyEvent, KeyState};
+use crate::input::{KeyEvent, KeyState, PointerEvent, ABS_X, ABS_Y, REL_HWHEEL, REL_WHEEL};
 use crate::windows::{BufferSpec, WindowManager};
 
 /// The Wayland socket path when no flag overrides it:
@@ -191,11 +196,25 @@ fn keys_bytes(codes: &[u32]) -> Vec<u8> {
     out
 }
 
-/// The server state: windows, keyboards, serials, focus.
+/// The server state: windows, keyboards, pointers, serials,
+/// focus.
 pub struct WaylandState {
     pub windows: WindowManager,
     /// Keyboards per client (a client may bind more than one).
     keyboards: HashMap<ClientId, Vec<WlKeyboard>>,
+    /// Pointers per client (a client may bind more than one).
+    pointers: HashMap<ClientId, Vec<WlPointer>>,
+    /// Pointer position in output coordinates. `f64`: relative
+    /// motion accumulates in sub-pixel steps, and the position
+    /// is clamped to the output on every update.
+    pointer_pos: (f64, f64),
+    /// evdev button codes currently held down.
+    pointer_buttons: HashSet<u16>,
+    /// The window under the pointer: (surface id, client,
+    /// surface). Independent of keyboard focus — the pointer
+    /// follows the topmost window under its position, even when
+    /// that is not the keyboard-focused window.
+    pointer_focus: Option<(wayland_backend::server::ObjectId, ClientId, WlSurface)>,
     serial: u32,
     /// evdev codes currently held down (for `enter`'s key list).
     pressed_keys: HashSet<u16>,
@@ -209,6 +228,12 @@ impl WaylandState {
         Self {
             windows: WindowManager::new(output_size),
             keyboards: HashMap::new(),
+            pointers: HashMap::new(),
+            // The pointer starts at the output center, so the
+            // first motion is relative to a sane place.
+            pointer_pos: (output_size.0 as f64 / 2.0, output_size.1 as f64 / 2.0),
+            pointer_buttons: HashSet::new(),
+            pointer_focus: None,
             serial: 0,
             pressed_keys: HashSet::new(),
             start: Instant::now(),
@@ -305,6 +330,201 @@ impl WaylandState {
             }
         }
     }
+
+    /// Register a pointer: send `enter` immediately if its
+    /// client already owns the surface under the pointer.
+    fn add_pointer(&mut self, client_id: ClientId, pointer: WlPointer) {
+        self.pointers
+            .entry(client_id.clone())
+            .or_default()
+            .push(pointer.clone());
+        if let Some((surface_id, focus_client, surface)) = self.pointer_focus.clone() {
+            if focus_client == client_id {
+                let serial = self.next_serial();
+                let (lx, ly) = self.pointer_local(&surface_id);
+                pointer.enter(serial, &surface, lx, ly);
+            }
+        }
+    }
+
+    fn remove_pointer(
+        &mut self,
+        client_id: ClientId,
+        pointer_id: &wayland_backend::server::ObjectId,
+    ) {
+        if let Some(pointers) = self.pointers.get_mut(&client_id) {
+            pointers.retain(|p| &p.id() != pointer_id);
+            if pointers.is_empty() {
+                self.pointers.remove(&client_id);
+            }
+        }
+    }
+
+    /// Surface-local pointer coordinates for a surface id: the
+    /// global position minus the window's placed origin.
+    fn pointer_local(&self, surface_id: &wayland_backend::server::ObjectId) -> (f64, f64) {
+        match self.windows.window(surface_id) {
+            Some(w) => (
+                self.pointer_pos.0 - w.x.max(0) as f64,
+                self.pointer_pos.1 - w.y.max(0) as f64,
+            ),
+            None => self.pointer_pos,
+        }
+    }
+
+    /// Recompute which window the pointer is over after a move
+    /// or a map/unmap. A change sends `leave` to the old
+    /// window's client's pointers and `enter` to the new
+    /// window's client's pointers (with surface-local
+    /// coordinates). No change, no events.
+    fn update_pointer_focus(&mut self) {
+        let pos = self.pointer_pos;
+        let new_focus = self
+            .windows
+            .window_at(pos.0, pos.1)
+            .map(|w| (w.surface_id.clone(), w.client_id.clone(), w.surface.clone()));
+        let new_id = new_focus.as_ref().map(|(id, _, _)| id.clone());
+        let old_id = self.pointer_focus.as_ref().map(|(id, _, _)| id.clone());
+        if new_id == old_id {
+            return;
+        }
+        let serial = self.next_serial();
+        if let Some((_, old_client, old_surface)) = self.pointer_focus.take() {
+            if let Some(pointers) = self.pointers.get(&old_client).cloned() {
+                for p in &pointers {
+                    p.leave(serial, &old_surface);
+                }
+            }
+        }
+        if let Some((surface_id, new_client, new_surface)) = &new_focus {
+            if let Some(pointers) = self.pointers.get(new_client).cloned() {
+                let (lx, ly) = self.pointer_local(surface_id);
+                for p in &pointers {
+                    p.enter(serial, new_surface, lx, ly);
+                }
+            }
+        }
+        self.pointer_focus = new_focus;
+    }
+
+    /// The pointer moved: recompute focus, then send `motion`
+    /// (with surface-local coordinates) to the focused
+    /// window's client's pointers, followed by `frame` on
+    /// version 5+ pointers.
+    fn pointer_moved(&mut self) {
+        self.update_pointer_focus();
+        let Some((surface_id, client_id, _)) = self.pointer_focus.clone() else {
+            return;
+        };
+        let Some(pointers) = self.pointers.get(&client_id).cloned() else {
+            return;
+        };
+        let (lx, ly) = self.pointer_local(&surface_id);
+        let time = self.time_ms();
+        for p in &pointers {
+            p.motion(time, lx, ly);
+            if p.version() >= 5 {
+                p.frame();
+            }
+        }
+    }
+
+    /// A pointer button press/release: update the held set and
+    /// send `button` to the focused window's client's pointers
+    /// (the evdev code is the Wayland button code). With no
+    /// window under the pointer the press is dropped — a button
+    /// without a preceding `enter` would be a protocol error.
+    fn pointer_button(&mut self, code: u16, pressed: bool) {
+        if pressed {
+            self.pointer_buttons.insert(code);
+        } else {
+            self.pointer_buttons.remove(&code);
+        }
+        let Some((_, client_id, _)) = self.pointer_focus.clone() else {
+            return;
+        };
+        let Some(pointers) = self.pointers.get(&client_id).cloned() else {
+            return;
+        };
+        let serial = self.next_serial();
+        let time = self.time_ms();
+        let state = if pressed {
+            wl_pointer::ButtonState::Pressed
+        } else {
+            wl_pointer::ButtonState::Released
+        };
+        for p in &pointers {
+            p.button(serial, time, code as u32, state);
+            if p.version() >= 5 {
+                p.frame();
+            }
+        }
+    }
+
+    /// A wheel step: send `axis` (plus `axis_discrete` on
+    /// version 5+ pointers) to the focused window's client's
+    /// pointers. One discrete step is 10 scroll units — the
+    /// convention libinput and weston use, so a client that
+    /// divides by 10 gets the click count back.
+    fn pointer_axis(&mut self, axis: u16, steps: i32) {
+        let axis = match axis {
+            REL_WHEEL => wl_pointer::Axis::VerticalScroll,
+            REL_HWHEEL => wl_pointer::Axis::HorizontalScroll,
+            _ => return,
+        };
+        let Some((_, client_id, _)) = self.pointer_focus.clone() else {
+            return;
+        };
+        let Some(pointers) = self.pointers.get(&client_id).cloned() else {
+            return;
+        };
+        let time = self.time_ms();
+        let value = steps as f64 * 10.0;
+        for p in &pointers {
+            p.axis(time, axis, value);
+            if p.version() >= 5 {
+                p.axis_discrete(axis, steps);
+                p.frame();
+            }
+        }
+    }
+
+    /// Apply evdev pointer events in order: relative motion
+    /// accumulates, absolute position sets, both clamped to the
+    /// output; buttons and wheel go straight through. A client
+    /// that never binds `wl_pointer` is unaffected, and so is a
+    /// client whose window is not under the pointer.
+    fn send_pointer_events(&mut self, events: &[PointerEvent]) {
+        let (w, h) = self.windows.output_size();
+        for ev in events {
+            match *ev {
+                PointerEvent::Relative { dx, dy } => {
+                    let nx = (self.pointer_pos.0 + dx as f64).clamp(0.0, (w - 1) as f64);
+                    let ny = (self.pointer_pos.1 + dy as f64).clamp(0.0, (h - 1) as f64);
+                    if (nx, ny) != self.pointer_pos {
+                        self.pointer_pos = (nx, ny);
+                        self.pointer_moved();
+                    }
+                }
+                PointerEvent::Absolute { axis, value } => {
+                    let (mut nx, mut ny) = self.pointer_pos;
+                    if axis == ABS_X {
+                        nx = (value as f64).clamp(0.0, (w - 1) as f64);
+                    } else if axis == ABS_Y {
+                        ny = (value as f64).clamp(0.0, (h - 1) as f64);
+                    } else {
+                        continue;
+                    }
+                    if (nx, ny) != self.pointer_pos {
+                        self.pointer_pos = (nx, ny);
+                        self.pointer_moved();
+                    }
+                }
+                PointerEvent::Button { code, pressed } => self.pointer_button(code, pressed),
+                PointerEvent::Axis { axis, steps } => self.pointer_axis(axis, steps),
+            }
+        }
+    }
 }
 
 /// Per-client data for the display: nothing to track — windows
@@ -397,6 +617,7 @@ impl WaylandServer {
             println!("[wayland] dispatch failed: {e}");
         }
         self.state.update_focus();
+        self.state.update_pointer_focus();
         if let Err(e) = self.display.flush_clients() {
             println!("[wayland] flush failed: {e}");
         }
@@ -420,6 +641,21 @@ impl WaylandServer {
         for callback in callbacks {
             callback.done(time);
         }
+        if let Err(e) = self.display.flush_clients() {
+            println!("[wayland] flush failed: {e}");
+        }
+    }
+
+    /// Forward evdev pointer events to the pointer clients:
+    /// relative motion accumulates, absolute position sets
+    /// (both clamped to the output), buttons and wheel go
+    /// through to the window under the pointer. With no window
+    /// under the pointer the events are dropped.
+    pub fn send_pointer_events(&mut self, events: &[PointerEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        self.state.send_pointer_events(events);
         if let Err(e) = self.display.flush_clients() {
             println!("[wayland] flush failed: {e}");
         }
@@ -502,7 +738,7 @@ impl GlobalDispatch<WlSeat, (), WaylandState> for WaylandState {
         data_init: &mut DataInit<'_, WaylandState>,
     ) {
         let seat = data_init.init(resource, ());
-        seat.capabilities(wl_seat::Capability::Keyboard);
+        seat.capabilities(wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer);
         seat.name("seat0".to_string());
     }
 }
@@ -712,10 +948,8 @@ impl Dispatch<WlSeat, (), WaylandState> for WaylandState {
                 state.add_keyboard(client.id(), keyboard);
             }
             wl_seat::Request::GetPointer { id } => {
-                // No pointer in this slice: the resource is
-                // accepted so the client does not get a protocol
-                // error, but it never sends events.
-                let _pointer: WlPointer = data_init.init(id, ());
+                let pointer = data_init.init(id, ());
+                state.add_pointer(client.id(), pointer);
             }
             wl_seat::Request::GetTouch { id } => {
                 let _touch: WlTouch = data_init.init(id, ());
@@ -753,6 +987,10 @@ impl Dispatch<WlPointer, (), WaylandState> for WaylandState {
         _dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, WaylandState>,
     ) {
+    }
+
+    fn destroyed(state: &mut WaylandState, client: ClientId, resource: &WlPointer, _data: &()) {
+        state.remove_pointer(client, &resource.id());
     }
 }
 

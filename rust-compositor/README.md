@@ -108,8 +108,8 @@ which still does not build here:
 - `wl_compositor` v4 + `wl_surface` — surfaces.
 - `wl_shm` v1 — shm buffers (Argb8888 / Xrgb8888 only; any
   other format is a protocol error that kills the client).
-- `wl_seat` v5 — keyboard only, named `seat0`, with a minimal
-  XKB keymap (evdev codes + 8) and repeat info 25/500.
+- `wl_seat` v5 — keyboard + pointer, named `seat0`, with a
+  minimal XKB keymap (evdev codes + 8) and repeat info 25/500.
 - `xdg_wm_base` v3 + `xdg_surface` + `xdg_toplevel` —
   toplevel windows. (Popups are accepted and ignored.)
 
@@ -127,6 +127,25 @@ to the focused client's `wl_keyboard` as key events (XKB
 code = evdev code + 8, states Pressed/Released/Repeated);
 entering a newly focused client re-sends the currently
 pressed keys. Frame callbacks fire after a successful present.
+
+**Pointer:** the input reader parses `EV_REL` (relative
+motion, wheel) and `EV_ABS` (absolute position) plus the
+mouse button codes (`BTN_LEFT`..`BTN_TASK`, which are
+`EV_KEY` codes — they never reach the keyboard path). The
+pointer starts at the output center; relative motion
+accumulates, absolute position sets it, both clamped to the
+output. Pointer focus follows the topmost mapped window under
+the pointer (independent of keyboard focus): `enter` /
+`leave` / `motion` with surface-local coordinates, `button`
+(the evdev code is the Wayland button code), and `axis` —
+one discrete wheel step is 10 scroll units plus
+`axis_discrete` on version 5+ pointers, the libinput/weston
+convention. A client that never binds `wl_pointer` is
+unaffected. Absolute axes are taken as output coordinates
+directly — there is no absinfo scaling in this slice, so a
+device whose axes do not already span the output would need
+one (a later piece). Touch is not in this slice: `wl_touch`
+resources are accepted but never send events.
 
 **Titles:** the xdg_toplevel title is recorded and logged on
 first map (`mapped window "red" 200x100 at (412, 334)`).
@@ -247,14 +266,14 @@ same as `rust-init`); it cannot be linked on this VM.
   compositor re-request its inputs (fake seat server).
 - `tests/wayland.rs` — a real Wayland client (wayland-client
   0.31, in the test only) opens windows, checks the frame
-  pixels, keys, stacking, disconnect, and bad-format kill.
+  pixels, keys, pointer motion/button/axis, stacking,
+  disconnect, and bad-format kill.
 
 ## What is NOT in this slice
 
 - dmabuf (`linux-dmabuf`) — shm buffers only.
-- Pointer / touch input to clients — keyboard only; the
-  pointer and touch resources are accepted but never send
-  events.
+- Touch input to clients, drag, or multi-pointer — the
+  `wl_touch` resource is accepted but never sends events.
 - Multi-window layout — windows are centered and stacked,
   no tiling, no moving, no resizing (a configure with a
   size is never sent; the client picks its buffer size).

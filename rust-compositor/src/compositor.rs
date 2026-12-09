@@ -178,19 +178,25 @@ impl<B: Backend> Compositor<B> {
     /// the seat on the session interval.
     pub fn step(&mut self) {
         // Input first: drain whatever arrived, log the keys,
-        // and forward them to the focused Wayland client (if
+        // forward them to the focused Wayland client, and
+        // forward pointer events to the pointer clients (if
         // any — unfocused keys belong to the shell, later).
         let mut input_eof = false;
         let mut input_revoked = false;
         if let Some(reader) = self.input.as_mut() {
             match reader.drain() {
-                Drain::Events(keys) => {
-                    for key in keys {
+                Drain::Events(batch) => {
+                    for key in batch.keys {
                         println!("[compositor] key {} {:?}", key.name(), key.state);
                         if let Some(server) = self.wayland.as_mut() {
                             server.send_key(key);
                         }
                         self.handled_keys.push(key);
+                    }
+                    if !batch.pointer.is_empty() {
+                        if let Some(server) = self.wayland.as_mut() {
+                            server.send_pointer_events(&batch.pointer);
+                        }
                     }
                 }
                 Drain::Empty => {}

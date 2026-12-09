@@ -153,6 +153,23 @@ impl Launcher {
         }
     }
 
+    /// The app row under window point (`x`, `y`), if any. A row
+    /// covers the full window width and its whole 40 px pitch —
+    /// the 4 px gap below the 36 px fill still belongs to the
+    /// row, so a pointer between rows does not fall through.
+    /// Only rows that fit in the window count.
+    pub fn row_at(&self, x: i32, y: i32, width: i32, height: i32) -> Option<usize> {
+        if x < 0 || x >= width || y < ROW_TOP {
+            return None;
+        }
+        let i = ((y - ROW_TOP) / ROW_HEIGHT) as usize;
+        if i < self.apps.len() && i < Self::visible_rows(height) {
+            Some(i)
+        } else {
+            None
+        }
+    }
+
     /// How many app rows fit in a window of this height.
     pub fn visible_rows(height: i32) -> usize {
         let footer = 56; // hint + status lines at the bottom
@@ -303,6 +320,28 @@ mod tests {
             AppEntry::new("compositor", AppState::Stopped),
             AppEntry::new("terminal", AppState::Waiting),
         ]
+    }
+
+    #[test]
+    fn row_at_hit_tests_rows_and_gaps() {
+        let l = Launcher::new(apps());
+        // Row 0 spans y 64..104, row 1 y 104..144, row 2 y
+        // 144..184; the 4 px gap below each fill still counts.
+        assert_eq!(l.row_at(320, 64, 640, 400), Some(0));
+        assert_eq!(l.row_at(320, 100, 640, 400), Some(0));
+        assert_eq!(l.row_at(320, 103, 640, 400), Some(0));
+        assert_eq!(l.row_at(320, 104, 640, 400), Some(1));
+        assert_eq!(l.row_at(320, 180, 640, 400), Some(2));
+        // Outside the rows: title bar, footer, past the end.
+        assert_eq!(l.row_at(320, 63, 640, 400), None);
+        assert_eq!(l.row_at(320, 184, 640, 400), None);
+        assert_eq!(l.row_at(320, 390, 640, 400), None);
+        // Outside the window horizontally.
+        assert_eq!(l.row_at(-1, 80, 640, 400), None);
+        assert_eq!(l.row_at(640, 80, 640, 400), None);
+        // Rows that do not fit in a short window do not count.
+        assert_eq!(l.row_at(160, 150, 320, 200), None);
+        assert_eq!(l.row_at(160, 100, 320, 200), Some(0));
     }
 
     #[test]
