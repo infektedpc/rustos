@@ -64,8 +64,11 @@ kernel, so it builds and tests on an ordinary Linux host.
   framed-reply reader the client uses.
 - `src/seat.rs` — seat daemon library (spec Part 3b): device
   registry, DRM master / EVIOCREVOKE ioctls, the seat socket
-  protocol, the `SeatDaemon` server, and the `request_gpu_fd` /
-  `request_device_fd` client.
+  protocol (device requests + session commands), the
+  `SeatDaemon` server, the session state machine (create /
+  switch / end, grant records, the event log), the poll-based
+  VT monitor (VT_GETSTATE), and the `request_gpu_fd` /
+  `request_device_fd` / `seat_command` clients.
 - `src/signals.rs` — signalfd setup, draining, and signal → action mapping.
 - `src/supervisor.rs` — `Supervisor`: spawn, reap, restart policies,
   crash-loop delay, shutdown, capability fd passing at spawn,
@@ -214,8 +217,8 @@ restart = "Always"
 ```
 
 ```bash
-rust-seat [--socket <path>] [--gpu <path>] [--input <path>]...
-# defaults: socket /run/seat.sock, gpu /dev/dri/card0, no inputs
+rust-seat [--socket <path>] [--gpu <path>] [--input <path>]... [--console <path> | --no-vt]
+# defaults: socket /run/seat.sock, gpu /dev/dri/card0, no inputs, console /dev/tty0
 ```
 
 Devices are named on the socket in the order given: the GPU is
@@ -236,24 +239,85 @@ seat-request [--socket <path>] [device]   # defaults: /run/seat.sock, gpu
 # received fd 7 for gpu from /run/seat.sock
 ```
 
-The daemon sets DRM master on the GPU node after opening it, and
-on a clean SIGTERM/SIGINT shutdown it drops master and revokes
-the input fds (EVIOCREVOKE), then unlinks the socket and exits 0.
-A node that cannot be opened — missing hardware, no permission,
-not a real device — is a warning, never fatal: the daemon still
-starts and serves the devices it does have, and a request for the
+### Sessions and switching
+
+The daemon tracks named sessions. It starts with one session,
+`seat0`, active. One session is active at a time; it holds DRM
+master and the live input fds. Device requests are granted to
+the active session and recorded against it.
+
+```bash
+seat-request [--socket <path>] create <name>   # new inactive session
+seat-request [--socket <path>] switch <name>   # make it active
+seat-request [--socket <path>] end <name>      # end it (active session falls back to seat0)
+seat-request [--socket <path>] session         # active session name
+seat-request [--socket <path>] sessions        # all sessions, active marked with *
+```
+
+```text
+client -> server:  "switch tty1\n" | "create tty1\n" | "end tty1\n" | "session\n" | "sessions\n"
+server -> client:  "O" + <message>     (success; no fd)
+server -> client:  "E" + <message>     (error; no fd)
+```
+
+A switch does the full handoff: the outgoing session loses DRM
+master (drop), every input node is revoked (EVIOCREVOKE) and
+re-opened — the revoke kills the open file description, so the
+re-open is what makes the next activation servable — and the
+incoming session is made DRM master. Switching to an unknown
+session is an error, never a guess; switching to the
+already-active session is a no-op (the live session must not
+lose its master over nothing). Ending the active session falls
+back to `seat0`; ending an inactive session just removes it,
+since its grants were already revoked when it was deactivated.
+The default session `seat0` cannot be ended — there must always
+be an active session to fall back to. Every step is recorded in
+the daemon's event log (`SeatDaemon::events`), with the ioctl
+outcome attached, so a switch on degraded hardware is provable
+instead of assumed.
+
+The daemon sets DRM master on the GPU node when a session is
+activated (including `seat0` at startup), and on a clean
+SIGTERM/SIGINT shutdown it drops master and revokes the input
+fds (EVIOCREVOKE), then unlinks the socket and exits 0. A node
+that cannot be opened — missing hardware, no permission, not a
+real device — is a warning, never fatal: the daemon still starts
+and serves the devices it does have, and a request for the
 missing one gets an `E` reply naming it. That is how it is tested
 here: this VM has no GPU, so the tests use `/dev/null` as the GPU
 and a temp file as an input node. The ioctls on a non-device fail
 gracefully (ENOTTY) rather than panicking — the same path the
-daemon takes on unexpected hardware.
+daemon takes on unexpected hardware. On a stand-in the switch
+still completes end to end (master drop/set fail, the revoke
+fails, the re-open succeeds and the generation counter moves);
+the event log records each step as degraded instead of the
+daemon crashing or wedging.
 
-Two honest limits: clients are served one at a time, sequentially
-(the spec's shape — a slow client stalls the next one, and there
-is no VT-switch session state machine yet), and there is no
-render-node flag yet (a second GPU like `renderD128` is a future
-`--gpu` repeat; today a render node is passed as a plain
-`DeviceAccess` capability instead).
+### VT detection
+
+On a real console the daemon also watches the VT: it opens
+`/dev/tty0` and polls VT_GETSTATE about every 500 ms. When the
+active VT changes, VT N maps to the session named `ttyN` — VT 2
+activates session `tty2` when it exists. A VT with no session
+is someone else's console: the daemon stays put and logs it,
+it never creates a session for a VT it does not know. This is
+detection only: the daemon follows switches someone else made
+(`chvt`, Ctrl+Alt+Fx); it never moves the kernel VT itself (no
+VT_ACTIVATE) and it does not run the VT_PROCESS acquire/release
+handshake. With no console — this VM has no `/dev/tty0` — the
+monitor is unavailable after one warning line and the socket
+commands are the only switch path. `--console <path>` points
+the monitor at a different console; `--no-vt` turns it off
+entirely.
+
+Three honest limits: clients are served one at a time,
+sequentially (the spec's shape — a slow client stalls the next
+one); there is no render-node flag yet (a second GPU like
+`renderD128` is a future `--gpu` repeat; today a render node is
+passed as a plain `DeviceAccess` capability instead); and the
+compositor still takes the GPU as a plain `DeviceAccess`
+capability today — making it ask the seat socket instead is a
+later wiring piece, not this one.
 
 ## Build
 
@@ -392,6 +456,28 @@ It never reboots unless it really is PID 1 — see the deviations.
   comes back under a new pid when the seat returns. The manifest
   rejects unknown dependencies, cycles (named in full),
   duplicate names, and relative `ready_socket` paths.
+- Seat sessions, in-process and end to end: the daemon starts
+  with `seat0` active and DRM master set (recorded as degraded
+  on the `/dev/null` stand-in); a switch from `seat0` to `tty1`
+  performs the full transition in order — master dropped, input
+  revoked, input re-opened with the generation counter moved,
+  master set for `tty1` — and the old session's grants are
+  cleared; switching to the active session is a no-op; an
+  unknown session, a duplicate create, and ending the default
+  session are all clean errors; ending the active session falls
+  back to `seat0`. Over the real socket (VT forced off with
+  `--console /nonexistent`), `seat-request` drives the same
+  flow — create, switch, request a working input fd on each
+  side of the switch, list sessions with the active one marked,
+  unknown switch rejected — and the daemon keeps serving after
+  every error.
+- VT detection, without a VT: a monitor with no console node is
+  unavailable and its poll says nothing; a monitor on
+  `/dev/null` fails VT_GETSTATE once and disables itself; a
+  fake monitor reports only real changes. A VT change is
+  mapped to the `tty<N>` session in-process — VT 2 activates
+  `tty2` when it exists, a VT with no session stays put and
+  creates nothing.
 
 The real mount function is deliberately *not* tested: it mutates
 the mount namespace of the test process (as root it would stack
@@ -400,7 +486,7 @@ tested instead; the real mounts run only as PID 1.
 
 ## Deviations from the spec prototype
 
-Six in the PID 1 prototype, plus four in the seat layer, plus
+Six in the PID 1 prototype, plus six in the seat layer, plus
 one protocol bump, all deliberate and documented in the code:
 
 1. **`rustix::signal::signalfd` does not exist.** rustix does not
@@ -458,10 +544,23 @@ one protocol bump, all deliberate and documented in the code:
     The spec's `serve_seat` is a blocking accept loop too; this
     keeps it, with a 100 ms poll timeout on the listener so
     SIGTERM/SIGINT still shut the daemon down promptly for a
-    clean teardown. There is no VT-switch session state machine
-    yet — `drop_drm_master` / `revoke_input` run at shutdown,
-    not on a VT switch.
-11. **The control protocol is version 2.** Version 1's
+    clean teardown. DRM master is set when a session is
+    activated (including `seat0` at startup), not when the
+    device is opened — the event log records it like every
+    later switch.
+11. **Session commands extend the seat protocol.** The spec's
+    protocol has only device requests; `switch` / `create` /
+    `end` / `session` / `sessions` are this crate's addition,
+    answered with an `O` + message reply (no fd). Old clients
+    that only ever send device names are unaffected.
+12. **VT detection is poll-based VT_GETSTATE, not the
+    VT_PROCESS acquire/release handshake.** The daemon notices
+    a switch someone else made and moves the seat session to
+    match; it does not register for release/acquire signals and
+    never blocks a console switch. The handshake is a later
+    piece if the daemon ever needs to *drive* VT switches
+    instead of following them.
+13. **The control protocol is version 2.** Version 1's
     `ServiceStatus` had no `waiting_on` field; adding it changes
     the postcard wire layout, so the version bumped (and the old
     client gets a clean version error) instead of silently
@@ -472,7 +571,14 @@ one protocol bump, all deliberate and documented in the code:
 - True sandboxing: the capability model passes handles down but
   does not stop a service from opening other devices itself
   (mount namespaces, seccomp, dropping privileges).
-- VT switching / session management for the seat daemon.
+- Compositor asking the seat socket: the compositor still takes
+  the GPU as a plain `DeviceAccess` capability today; making it
+  request fds from the seat daemon instead is a later wiring
+  piece.
+- Driving VT switches: the daemon detects VT switches and moves
+  the seat session to match, but a seat `switch` does not move
+  the kernel VT (no VT_ACTIVATE), and there is no VT_PROCESS
+  acquire/release handshake.
 - A render-node flag for split SoCs (`renderD128` alongside
   `card0`).
 - FDT parsing for hardware discovery.

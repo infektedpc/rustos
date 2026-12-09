@@ -7,21 +7,27 @@
 //!
 //! ```text
 //! rust-seat [--socket <path>] [--gpu <path>] [--input <path>]...
+//!          [--console <path> | --no-vt]
 //! ```
 //!
 //! Defaults: socket `/run/seat.sock`, GPU `/dev/dri/card0`, no
-//! input nodes. A node that cannot be opened (missing hardware, no
-//! permission, not a real device) is a warning, never fatal — the
-//! daemon still starts and serves the devices it does have. The
-//! socket bind failing is fatal (exit 1): without its socket the
-//! daemon is useless, and the supervisor restarts it per policy.
+//! input nodes, VT console `/dev/tty0`. A node that cannot be
+//! opened (missing hardware, no permission, not a real device) is
+//! a warning, never fatal — the daemon still starts and serves the
+//! devices it does have. The socket bind failing is fatal (exit
+//! 1): without its socket the daemon is useless, and the
+//! supervisor restarts it per policy. A missing VT console only
+//! disables VT detection (a warning at startup): session switches
+//! still work over the socket command.
 //!
 //! SIGTERM/SIGINT shut it down cleanly: DRM master is dropped,
 //! input fds are revoked, the socket file is unlinked, exit 0. A
 //! SIGKILL skips that path, but the kernel releases the master when
 //! the fd closes anyway, so that is safe too.
 
-use rust_init::seat::{SeatConfig, SeatDaemon, DEFAULT_GPU_PATH, DEFAULT_SEAT_SOCKET_PATH};
+use rust_init::seat::{
+    SeatConfig, SeatDaemon, DEFAULT_CONSOLE_PATH, DEFAULT_GPU_PATH, DEFAULT_SEAT_SOCKET_PATH,
+};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -61,10 +67,16 @@ fn parse_args() -> Result<SeatConfig, String> {
             "--input" => {
                 inputs.push(args.next().ok_or("--input needs a path")?);
             }
+            "--console" => {
+                config.console_path = Some(args.next().ok_or("--console needs a path")?);
+            }
+            "--no-vt" => {
+                config.console_path = None;
+            }
             "--help" | "-h" => {
                 println!(
-                    "usage: rust-seat [--socket <path>] [--gpu <path>] [--input <path>]...\n\
-                     defaults: socket {DEFAULT_SEAT_SOCKET_PATH}, gpu {DEFAULT_GPU_PATH}"
+                    "usage: rust-seat [--socket <path>] [--gpu <path>] [--input <path>]... [--console <path> | --no-vt]\n\
+                     defaults: socket {DEFAULT_SEAT_SOCKET_PATH}, gpu {DEFAULT_GPU_PATH}, console {DEFAULT_CONSOLE_PATH}"
                 );
                 std::process::exit(0);
             }
