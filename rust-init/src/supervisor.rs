@@ -20,9 +20,13 @@ use crate::protocol::{
     Command as ProtoCommand, RequestMsg, Response, ResponseMsg, ServiceState, ServiceStatus,
     PROTOCOL_VERSION,
 };
+use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+use rustix::fd::{AsRawFd, OwnedFd};
+use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{wait, WaitOptions, WaitStatus};
 use std::collections::HashMap;
+use std::os::unix::io::RawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -34,6 +38,33 @@ pub const DEFAULT_CRASH_WINDOW: Duration = Duration::from_secs(1);
 /// How long to wait before restarting a service that crashed inside
 /// the crash window (spec: 1 second).
 pub const DEFAULT_CRASH_DELAY: Duration = Duration::from_secs(1);
+
+/// First fd number a passed capability lands on (spec Part 1 item
+/// 3). The `DeviceAccess` entries of a service, in manifest order,
+/// are passed down at fds 3, 4, 5, ... — fds 0/1/2 stay stdio.
+/// `Other` capabilities take no fd and do not consume a number.
+pub const FIRST_CAPABILITY_FD: RawFd = 3;
+
+/// Open every `DeviceAccess` capability, in manifest order, and
+/// return the fds in that order — the child receives them at
+/// [`FIRST_CAPABILITY_FD`], `+1`, `+2`, ... `Other` capabilities
+/// take no fd. Devices are opened read-write with CLOEXEC: the
+/// originals close on exec, only the `dup2`'d targets survive (see
+/// `spawn`). The first open failure aborts the whole list, naming
+/// the device — a missing device is a spawn failure, never a panic
+/// and never PID 1's death.
+fn open_capability_fds(capabilities: &[Capability]) -> Result<Vec<OwnedFd>, String> {
+    let mut fds = Vec::new();
+    for cap in capabilities {
+        if let Capability::DeviceAccess(path) = cap {
+            match rustix::fs::open(path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()) {
+                Ok(fd) => fds.push(fd),
+                Err(e) => return Err(format!("cannot open device {path}: {e}")),
+            }
+        }
+    }
+    Ok(fds)
+}
 
 /// A service to supervise: what to run and how to treat its exits.
 /// The spec's `ServiceConfig` with owned strings instead of
@@ -78,6 +109,11 @@ pub struct ManagedService {
     /// How this service last exited, if it has exited
     /// ("exit code 1", "killed by signal 15", ...).
     pub last_exit: Option<String>,
+    /// Why the last spawn attempt failed, if it did ("cannot open
+    /// device /dev/...: ...", "No such file or directory", ...).
+    /// `start_service` hands this back so an operator — human or
+    /// initctl — learns the reason instead of a generic failure.
+    pub last_error: Option<String>,
 }
 
 /// Describe a `WaitStatus` the way a human (and `initctl status`)
@@ -125,6 +161,7 @@ impl Supervisor {
                     restarts: 0,
                     stopped: false,
                     last_exit: None,
+                    last_error: None,
                 })
                 .collect(),
             pid_map: HashMap::new(),
@@ -147,13 +184,34 @@ impl Supervisor {
 
     /// Spawn one service (by index). A spawn failure is logged and
     /// the service stays down — PID 1 never dies over one bad
-    /// service (spec Part 2: never panic in PID 1).
+    /// service (spec Part 2: never panic in PID 1). That covers
+    /// capability opens too: a missing device fails the spawn with
+    /// the device path in the error, and the service stays down
+    /// until an operator starts it with initctl.
     pub fn spawn(&mut self, idx: usize) {
-        let (name, exec, args) = {
+        let (name, exec, args, capabilities) = {
             let c = &self.services[idx].config;
-            (c.name.clone(), c.exec.clone(), c.args.clone())
+            (
+                c.name.clone(),
+                c.exec.clone(),
+                c.args.clone(),
+                c.capabilities.clone(),
+            )
         };
         println!("[init] Starting service: {name}");
+        // Open capability devices before forking (spec Part 1 item
+        // 3). Any failure aborts the spawn — the service stays down.
+        let cap_fds = match open_capability_fds(&capabilities) {
+            Ok(fds) => fds,
+            Err(e) => {
+                eprintln!("[init] Failed to start {name}: {e}");
+                let svc = &mut self.services[idx];
+                svc.child = None;
+                svc.restart_at = None;
+                svc.last_error = Some(e);
+                return;
+            }
+        };
         let mut cmd = Command::new(&exec);
         cmd.args(&args);
         // Children must not inherit the supervisor's blocked signal
@@ -164,11 +222,46 @@ impl Supervisor {
         // delivered. Reset the mask to empty between fork and exec.
         // (The spec prototype has this latent bug: it spawns with no
         // mask reset, so its services would be unkillable by SIGTERM.)
+        //
+        // The same hook passes capability fds down: each opened
+        // device is `dup2`'d onto fd 3, 4, 5, ... in manifest
+        // order. The closure must own the fds (`pre_exec` requires
+        // `'static`): after fork it dups them in the child, and the
+        // parent's copies close when the `Command` is dropped after
+        // `spawn()` returns.
+        //
+        // Two details matter. First, `dup2` is a no-op when source
+        // and target are the same fd — and in that case it leaves
+        // FD_CLOEXEC set, so the fd would close on exec. The
+        // CLOEXEC flag is therefore cleared explicitly on every
+        // target, whether or not a `dup2` happened. Second, the
+        // dups run in ascending target order: the sources are the
+        // lowest free fds in ascending order too, so no `dup2` can
+        // ever clobber a source another one still needs.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 nix::sys::signal::SigSet::empty()
                     .thread_set_mask()
                     .map_err(std::io::Error::from)?;
+                for (i, fd) in cap_fds.iter().enumerate() {
+                    let target = FIRST_CAPABILITY_FD + i as RawFd;
+                    let src = fd.as_raw_fd();
+                    if src != target {
+                        // `dup2_raw` hands back ownership of the
+                        // target fd; the fd must survive exec, so
+                        // forget the wrapper instead of closing it.
+                        let dup =
+                            nix::unistd::dup2_raw(fd, target).map_err(std::io::Error::from)?;
+                        std::mem::forget(dup);
+                    }
+                    // `fcntl` needs an `AsFd`; borrow the target fd
+                    // for the call (it is valid — `dup2` just made
+                    // it — so the borrow is sound). This is inside
+                    // the closure's `unsafe` block already.
+                    let borrowed = std::os::fd::BorrowedFd::borrow_raw(target);
+                    fcntl(borrowed, FcntlArg::F_SETFD(FdFlag::empty()))
+                        .map_err(std::io::Error::from)?;
+                }
                 Ok(())
             });
         }
@@ -181,6 +274,7 @@ impl Supervisor {
                 svc.last_start = Some(Instant::now());
                 svc.restart_at = None;
                 svc.restarts += 1;
+                svc.last_error = None;
                 // A (re)spawn clears the operator-stopped flag: this
                 // service is running again by definition.
                 svc.stopped = false;
@@ -190,6 +284,7 @@ impl Supervisor {
                 let svc = &mut self.services[idx];
                 svc.child = None;
                 svc.restart_at = None;
+                svc.last_error = Some(e.to_string());
             }
         }
     }
@@ -386,7 +481,10 @@ impl Supervisor {
         if self.is_running(idx) {
             Ok(())
         } else {
-            Err(format!("failed to start service '{name}' (see init log)"))
+            Err(self.services[idx]
+                .last_error
+                .clone()
+                .unwrap_or_else(|| format!("failed to start service '{name}' (see init log)")))
         }
     }
 

@@ -6,7 +6,7 @@
 //! behind one mutex. Without it, one test's `pump()` could reap
 //! another test's child.
 
-use rust_init::manifest::RestartPolicy;
+use rust_init::manifest::{Capability, RestartPolicy};
 use rust_init::supervisor::{ServiceConfig, Supervisor};
 use rustix::io::Errno;
 use rustix::process::{kill_process, waitpid, Pid, Signal, WaitOptions};
@@ -17,6 +17,49 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 fn lock() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A unique temp path for this test process.
+fn unique_path(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "rust-init-cap-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ))
+}
+
+/// Pump the supervisor until service `idx` has no running child, or
+/// panic after `timeout`. (Services under test exit on their own.)
+fn wait_until_dead(sup: &mut Supervisor, idx: usize, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while sup.is_running(idx) || sup.restart_pending(idx) {
+        if std::time::Instant::now() > deadline {
+            sup.shutdown();
+            panic!("service {idx} did not stop within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        sup.pump();
+    }
+}
+
+fn config_with_caps(
+    name: &str,
+    exec: &str,
+    args: &[&str],
+    restart: RestartPolicy,
+    capabilities: Vec<Capability>,
+) -> ServiceConfig {
+    ServiceConfig {
+        name: name.to_string(),
+        exec: exec.to_string(),
+        args: args.iter().map(|s| s.to_string()).collect(),
+        restart,
+        after: vec![],
+        capabilities,
+    }
 }
 
 fn config(name: &str, exec: &str, args: &[&str], restart: RestartPolicy) -> ServiceConfig {
@@ -219,4 +262,161 @@ fn shutdown_terminates_services() {
         .unwrap_err();
         assert_eq!(err, Errno::CHILD);
     }
+}
+
+// -- Capability enforcement (spec Part 1 item 3) ------------------
+//
+// The supervisor opens each `DeviceAccess` entry and passes the fd
+// down at fds 3, 4, 5, ... in manifest order. `fd-probe` is the
+// witness: it reads a named fd and writes what it got into a file,
+// so the test can prove the child really received a working fd.
+
+#[test]
+fn capability_fd_is_passed_to_child() {
+    let _guard = lock();
+    let device = unique_path("device");
+    std::fs::write(&device, "hello-capability\n").unwrap();
+    let out = unique_path("out");
+    let probe = env!("CARGO_BIN_EXE_fd-probe");
+    let mut sup = Supervisor::new(vec![config_with_caps(
+        "probe",
+        probe,
+        &["3", out.to_str().unwrap()],
+        RestartPolicy::Never,
+        vec![Capability::DeviceAccess(
+            device.to_str().unwrap().to_string(),
+        )],
+    )]);
+    fast(&mut sup);
+    sup.spawn_all();
+    assert!(sup.is_running(0), "probe service should have started");
+    wait_until_dead(&mut sup, 0, Duration::from_secs(5));
+    assert_eq!(sup.services[0].restarts, 1);
+    // The child read fd 3 and wrote exactly what the device held.
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "hello-capability\n");
+    let _ = std::fs::remove_file(&device);
+    let _ = std::fs::remove_file(&out);
+    sup.shutdown();
+}
+
+#[test]
+fn capability_fds_land_in_manifest_order() {
+    let _guard = lock();
+    let first = unique_path("first");
+    let second = unique_path("second");
+    std::fs::write(&first, "first-file\n").unwrap();
+    std::fs::write(&second, "second-file\n").unwrap();
+    let out_first = unique_path("out-first");
+    let out_second = unique_path("out-second");
+    let probe = env!("CARGO_BIN_EXE_fd-probe");
+    let mut sup = Supervisor::new(vec![config_with_caps(
+        "probe",
+        probe,
+        &[
+            "3",
+            out_first.to_str().unwrap(),
+            "4",
+            out_second.to_str().unwrap(),
+        ],
+        RestartPolicy::Never,
+        vec![
+            Capability::DeviceAccess(first.to_str().unwrap().to_string()),
+            Capability::DeviceAccess(second.to_str().unwrap().to_string()),
+        ],
+    )]);
+    fast(&mut sup);
+    sup.spawn_all();
+    wait_until_dead(&mut sup, 0, Duration::from_secs(5));
+    // First capability -> fd 3, second -> fd 4. A swap here would
+    // swap the outputs.
+    assert_eq!(std::fs::read_to_string(&out_first).unwrap(), "first-file\n");
+    assert_eq!(
+        std::fs::read_to_string(&out_second).unwrap(),
+        "second-file\n"
+    );
+    for p in [&first, &second, &out_first, &out_second] {
+        let _ = std::fs::remove_file(p);
+    }
+    sup.shutdown();
+}
+
+#[test]
+fn other_capability_takes_no_fd_number() {
+    let _guard = lock();
+    let device = unique_path("device");
+    std::fs::write(&device, "only-device\n").unwrap();
+    let out = unique_path("out");
+    let probe = env!("CARGO_BIN_EXE_fd-probe");
+    let mut sup = Supervisor::new(vec![config_with_caps(
+        "probe",
+        probe,
+        &["3", out.to_str().unwrap()],
+        RestartPolicy::Never,
+        vec![
+            Capability::Other("something-else".to_string()),
+            Capability::DeviceAccess(device.to_str().unwrap().to_string()),
+        ],
+    )]);
+    fast(&mut sup);
+    sup.spawn_all();
+    wait_until_dead(&mut sup, 0, Duration::from_secs(5));
+    // The `Other` entry consumed no fd number: the device is fd 3.
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "only-device\n");
+    let _ = std::fs::remove_file(&device);
+    let _ = std::fs::remove_file(&out);
+    sup.shutdown();
+}
+
+#[test]
+fn missing_device_fails_spawn_cleanly() {
+    let _guard = lock();
+    let missing = "/nonexistent/rust-init-test-device";
+    let mut sup = Supervisor::new(vec![
+        config_with_caps(
+            "broken",
+            "/bin/true",
+            &[],
+            RestartPolicy::Never,
+            vec![Capability::DeviceAccess(missing.to_string())],
+        ),
+        config("sleeper", "/bin/sleep", &["60"], RestartPolicy::Always),
+    ]);
+    fast(&mut sup);
+    sup.spawn_all();
+    // The broken service never started; the supervisor is alive and
+    // the healthy service runs beside it.
+    assert!(!sup.is_running(0), "missing device must fail the spawn");
+    assert!(sup.is_running(1), "supervisor must stay alive");
+    // A manual start fails too, naming the device.
+    let err = sup.start_service("broken").unwrap_err();
+    assert!(
+        err.contains(missing),
+        "spawn error must name the device: {err}"
+    );
+    assert!(!sup.is_running(0));
+    sup.shutdown();
+}
+
+#[test]
+fn directory_capability_fails_spawn_cleanly() {
+    let _guard = lock();
+    // A directory is not a device node: opening it read-write fails
+    // (EISDIR), and that must fail the spawn, not PID 1.
+    let dir = std::env::temp_dir();
+    let mut sup = Supervisor::new(vec![config_with_caps(
+        "dir",
+        "/bin/true",
+        &[],
+        RestartPolicy::Never,
+        vec![Capability::DeviceAccess(dir.to_str().unwrap().to_string())],
+    )]);
+    fast(&mut sup);
+    sup.spawn_all();
+    assert!(!sup.is_running(0), "directory device must fail the spawn");
+    let err = sup.start_service("dir").unwrap_err();
+    assert!(
+        err.contains("cannot open device"),
+        "spawn error must name the failure: {err}"
+    );
+    sup.shutdown();
 }

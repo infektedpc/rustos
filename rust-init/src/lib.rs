@@ -17,8 +17,10 @@ pub mod control;
 pub mod manifest;
 pub mod mounts;
 pub mod protocol;
+pub mod seat;
 pub mod signals;
 pub mod supervisor;
 
 pub use manifest::{Capability, Manifest, RestartPolicy, ServiceManifest};
+pub use seat::{request_device_fd, request_gpu_fd, SeatConfig, SeatDaemon};
 pub use supervisor::{ManagedService, ServiceConfig, Supervisor};

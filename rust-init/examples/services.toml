@@ -3,11 +3,20 @@
 # Load it with: `rust-init --manifest examples/services.toml --no-mount`
 # (the --no-mount flag is for smoke-testing on a dev host; as real
 # PID 1, omit it so Stage 0 mounts /proc, /sys, /dev, /tmp first.)
+#
+# The seat-manager here is `rust-seat`, the seat daemon in this
+# repo: it opens the GPU + input nodes itself and serves their fds
+# over its socket, so it needs no capabilities. The compositor
+# instead receives its GPU fd directly from PID 1 via a
+# `DeviceAccess` capability — the other half of the model. (On a
+# dev host without /dev/dri/card0 the compositor fails to start
+# with a clear "cannot open device" error; that is the intended
+# behaviour — a missing device fails the spawn, never PID 1.)
 
 [[service]]
 name = "seat-manager"
-exec = "/bin/seatd"
-args = ["-g", "video"]
+exec = "rust-seat"
+args = ["--gpu", "/dev/dri/card0", "--input", "/dev/input/event0"]
 restart = "Always"
 
 [[service]]
@@ -15,4 +24,4 @@ name = "compositor"
 exec = "/bin/my-compositor"
 after = ["seat-manager"]
 restart = "OnFailure"
-capabilities = ["DeviceAccess(/dev/dri/card0)", "DeviceAccess(/dev/input)"]
+capabilities = ["DeviceAccess(/dev/dri/card0)"]

@@ -17,13 +17,30 @@ path = "src/main.rs"
 name = "initctl"
 path = "src/bin/initctl.rs"
 
+[[bin]]
+name = "rust-seat"
+path = "src/bin/rust_seat.rs"
+
+[[bin]]
+name = "seat-request"
+path = "src/bin/seat_request.rs"
+
+[[bin]]
+name = "fd-probe"
+path = "src/bin/fd_probe.rs"
+
 [dependencies]
 polling = "3.7"
-rustix = { version = "0.38", features = ["fs", "mount", "process", "system"] }
+# "net" for the seat daemon's Unix sockets + SCM_RIGHTS (spec Part
+# 3b). The `ioctl` module (DRM master, EVIOCREVOKE) is not
+# feature-gated in rustix 0.38.
+rustix = { version = "0.38", features = ["fs", "mount", "process", "system", "net"] }
 # rustix does not implement signalfd (it is `not_implemented!` in both
 # rustix 0.38 and 1.x), so the signalfd half of the spec's design uses
 # nix — the other crate in the spec's table ("rustix, nix").
-nix = { version = "0.31", features = ["signal"] }
+# "fs" for the fcntl calls the capability model needs (clearing
+# FD_CLOEXEC on a passed fd, O_NONBLOCK on the seat listener).
+nix = { version = "0.31", features = ["signal", "fs"] }
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.9"
 # Binary control protocol (initctl): postcard is the spec's first

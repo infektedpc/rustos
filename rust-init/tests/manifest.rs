@@ -31,6 +31,14 @@ fn example_manifest_loads() {
     let manifest = Manifest::from_file("examples/services.toml").unwrap();
     assert_eq!(manifest.service.len(), 2);
     assert_eq!(manifest.service[0].name, "seat-manager");
+    assert_eq!(manifest.service[0].exec, "rust-seat");
     assert_eq!(manifest.service[1].name, "compositor");
     assert_eq!(manifest.service[1].after, vec!["seat-manager".to_string()]);
+    // The compositor receives its GPU fd directly from PID 1.
+    assert_eq!(
+        manifest.service[1].capabilities,
+        vec![rust_init::manifest::Capability::DeviceAccess(
+            "/dev/dri/card0".to_string()
+        )]
+    );
 }
