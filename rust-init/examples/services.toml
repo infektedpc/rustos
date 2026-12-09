@@ -38,7 +38,15 @@ ready_socket = "/run/seat.sock"
 
 [[service]]
 name = "compositor"
-exec = "/bin/my-compositor"
+exec = "rust-compositor"
 after = ["seat-manager"]
 restart = "OnFailure"
 capabilities = ["SeatAccess(gpu)", "SeatAccess(input0)"]
+# `rust-compositor` is the real compositor binary (crate
+# `~/workspace/rust-os/rust-compositor/`): it takes the GPU fd on
+# fd 3 and the input fd on fd 4, modesets the display, renders
+# the first frame with wgpu, and reads evdev input. It takes the
+# seat socket from `--seat-socket` (default `/run/seat.sock`,
+# matching the `seat_socket` field above) so it can re-request
+# its input fds after a session switch. `--mock` runs it
+# headless (no DRM) for dev-host smoke tests.

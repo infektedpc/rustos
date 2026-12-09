@@ -1,0 +1,45 @@
+[package]
+name = "rust-compositor"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS Linux compositor, first slice: seat-served GPU/input fds, DRM/KMS modeset, wgpu frame, evdev input loop."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "rust-compositor"
+path = "src/main.rs"
+
+[lib]
+name = "rust_compositor"
+path = "src/lib.rs"
+
+[dependencies]
+# DRM/KMS modesetting + dumb-buffer scanout (pure Rust bindings, no
+# libdrm needed at link time).
+drm = "0.14"
+# Offscreen rendering: the frame is rendered by wgpu into a texture
+# and read back into the DRM dumb buffer (wgpu cannot own DRM scanout
+# directly — see README, "Backend choice").
+wgpu = "26"
+# Blocking on wgpu's async adapter/device requests.
+pollster = "0.4"
+# The frame loop waits on the input fd with a timeout (frame pacing
+# + seat session polling), same crate the supervisor uses.
+polling = "3.7"
+# fstat/fcntl on the passed fds; `pipe` for the tests' input fds.
+rustix = { version = "0.38", features = ["fs", "pipe"] }
+# The seat client: re-requesting input fds after a session switch
+# reuses the supervisor's proven SEQPACKET/SCM_RIGHTS client
+# (`request_device_fd`, `seat_command`) instead of duplicating it.
+rust-init = { path = "../rust-init" }
+
+[profile.release]
+opt-level = "z"     # Optimize for binary size
+lto = true          # Link-time optimization
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+# The switch test's fake seat server speaks the seat protocol
+# over a Unix SEQPACKET socket (rustix "net").
+rustix = { version = "0.38", features = ["fs", "net"] }

@@ -632,6 +632,8 @@ deliberate and documented in the code:
   `card0`).
 - FDT parsing for hardware discovery.
 - A real compositor: the supervisor can now hand a service its
-  seat-served fds, but no compositor binary exists in this repo
-  yet — the smithay/wgpu compositor itself is a later piece, and
-  it will be the first real consumer of `SeatAccess`.
+  seat-served fds, and the first compositor exists — the
+  `rust-compositor` crate (`~/workspace/rust-os/rust-compositor/`,
+  its own repo): DRM/KMS modeset, a wgpu first frame, evdev
+  input, and seat-switch input re-request. It is the first real
+  consumer of `SeatAccess`.
