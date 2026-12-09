@@ -1,0 +1,42 @@
+[package]
+name = "rust-shell"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS desktop shell/launcher: a minimal Wayland client that opens one xdg_toplevel window on the compositor's socket, lists the supervisor's services, and launches them by keyboard."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "rust-shell"
+path = "src/main.rs"
+
+[lib]
+name = "rust_shell"
+path = "src/lib.rs"
+
+[dependencies]
+# The Wayland client (pure Rust — the same crates the
+# compositor's server side uses, client half).
+wayland-client = "0.31"
+wayland-backend = "0.3"
+wayland-protocols = { version = "0.32", features = ["client"] }
+# memfd for the shm pool.
+rustix = { version = "0.38", features = ["fs"] }
+# The supervisor's control protocol (Status/Start over the
+# initctl socket) and manifest parser — the shell launches
+# services by talking to PID 1, not by forking them itself.
+rust-init = { path = "../rust-init" }
+# The event loop waits on the Wayland socket with a 1 s timeout
+# so the clock ticks even when no input arrives.
+polling = "3.7"
+
+[profile.release]
+opt-level = "z"     # Optimize for binary size
+lto = true          # Link-time optimization
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+# The integration test drives the real compositor in-process
+# (mock backend) and a real supervisor + control socket.
+rust-compositor = { path = "../rust-compositor" }
+rustix = { version = "0.38", features = ["fs", "pipe"] }

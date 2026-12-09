@@ -29,7 +29,7 @@ fn manifest_builds_supervisor() {
 #[test]
 fn example_manifest_loads() {
     let manifest = Manifest::from_file("examples/services.toml").unwrap();
-    assert_eq!(manifest.service.len(), 2);
+    assert_eq!(manifest.service.len(), 3);
     assert_eq!(manifest.service[0].name, "seat-manager");
     assert_eq!(manifest.service[0].exec, "rust-seat");
     assert_eq!(
@@ -51,4 +51,9 @@ fn example_manifest_loads() {
             rust_init::manifest::Capability::SeatAccess("input0".to_string()),
         ]
     );
+    // The launcher comes last: it needs the compositor up before
+    // its Wayland socket exists.
+    assert_eq!(manifest.service[2].name, "shell");
+    assert_eq!(manifest.service[2].exec, "rust-shell");
+    assert_eq!(manifest.service[2].after, vec!["compositor".to_string()]);
 }
