@@ -13,16 +13,26 @@
 //! ```
 //!
 //! `restart` is one of `Always`, `OnFailure` (the default), `Never`.
-//! `after` names services that should start first; it is recorded for
-//! dependency ordering, which is a later piece — services currently
-//! spawn in manifest order. `capabilities` are enforced by the
-//! supervisor (spec Part 1 item 3): every `DeviceAccess` entry is
-//! opened by PID 1 and passed down to the child at a fixed fd
+//! `after` names services that must be *ready* before this one
+//! spawns, and is enforced by the supervisor (dependency ordering,
+//! spec Part 1 item 1 + Part 2 Stage 1 → Stage 2 → Stage 3): the
+//! spawn order is resolved at load time (topological sort), and a
+//! service is only released once every service in its `after` list
+//! is ready. `ready_socket` declares how a service becomes ready:
+//! when set, the service is ready once it is running *and* the
+//! socket path exists (e.g. the seat daemon is ready once
+//! `/run/seat.sock` exists). A service with no `ready_socket` is
+//! ready as soon as it is running. `capabilities` are enforced by
+//! the supervisor (spec Part 1 item 3): every `DeviceAccess` entry
+//! is opened by PID 1 and passed down to the child at a fixed fd
 //! number (see `supervisor::spawn` and the README); `Other` entries
-//! are recorded only. A malformed capability entry fails the whole
-//! manifest load.
+//! are recorded only. A malformed capability entry, an `after`
+//! naming an unknown service, a dependency cycle, a duplicate
+//! service name, or a relative `ready_socket` path fails the whole
+//! manifest load, with the bad entry named.
 
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fmt;
 
 /// Restart policy for a supervised service (spec Part 1 / §3a).
@@ -105,10 +115,17 @@ pub struct ServiceManifest {
     /// Arguments to the binary.
     #[serde(default)]
     pub args: Vec<String>,
-    /// Services that should start before this one (recorded, not
-    /// enforced yet — see the module docs).
+    /// Services that must be ready before this one spawns
+    /// (enforced — see the module docs). Resolved at manifest
+    /// load: an unknown name or a cycle rejects the whole load.
     #[serde(default)]
     pub after: Vec<String>,
+    /// Socket path whose existence marks this service ready, once
+    /// it is running (e.g. `"/run/seat.sock"` for the seat daemon).
+    /// `None` means ready as soon as it is running. Must be an
+    /// absolute path when set — a relative path rejects the load.
+    #[serde(default)]
+    pub ready_socket: Option<String>,
     /// What to do when the service exits.
     #[serde(default)]
     pub restart: RestartPolicy,
@@ -132,6 +149,11 @@ pub struct Manifest {
 pub enum ManifestError {
     Io(std::io::Error),
     Parse(toml::de::Error),
+    /// The TOML parsed, but the dependency graph or a readiness
+    /// declaration is bad (unknown dependency, cycle, duplicate
+    /// name, relative `ready_socket`). The message names the bad
+    /// entry.
+    Validation(String),
 }
 
 impl fmt::Display for ManifestError {
@@ -139,6 +161,7 @@ impl fmt::Display for ManifestError {
         match self {
             ManifestError::Io(e) => write!(f, "cannot read manifest: {e}"),
             ManifestError::Parse(e) => write!(f, "cannot parse manifest: {e}"),
+            ManifestError::Validation(e) => write!(f, "invalid manifest: {e}"),
         }
     }
 }
@@ -148,6 +171,7 @@ impl std::error::Error for ManifestError {
         match self {
             ManifestError::Io(e) => Some(e),
             ManifestError::Parse(e) => Some(e),
+            ManifestError::Validation(_) => None,
         }
     }
 }
@@ -165,16 +189,125 @@ impl From<toml::de::Error> for ManifestError {
 }
 
 impl Manifest {
-    /// Parse a manifest from TOML text.
-    pub fn from_toml(text: &str) -> Result<Manifest, toml::de::Error> {
-        toml::from_str(text)
+    /// Parse a manifest from TOML text. The TOML must parse *and*
+    /// the dependency graph must validate — an unknown `after`
+    /// name, a cycle, a duplicate service name, or a relative
+    /// `ready_socket` rejects the whole load with the bad entry
+    /// named (see [`ManifestError::Validation`]).
+    pub fn from_toml(text: &str) -> Result<Manifest, ManifestError> {
+        let manifest: Manifest = toml::from_str(text).map_err(ManifestError::Parse)?;
+        manifest.validate().map_err(ManifestError::Validation)?;
+        Ok(manifest)
+    }
+
+    /// Validate the dependency graph and the readiness
+    /// declarations, without parsing. [`dependency_order`] does the
+    /// graph work; this adds the `ready_socket` rule (absolute
+    /// paths only — PID 1's working directory is `/`, so a relative
+    /// path would be a silent footgun).
+    fn validate(&self) -> Result<(), String> {
+        let names: Vec<String> = self.service.iter().map(|s| s.name.clone()).collect();
+        let deps: Vec<Vec<String>> = self.service.iter().map(|s| s.after.clone()).collect();
+        dependency_order(&names, &deps)?;
+        for svc in &self.service {
+            if let Some(sock) = &svc.ready_socket {
+                if !sock.starts_with('/') {
+                    return Err(format!(
+                        "service '{}': ready_socket {sock:?} must be an absolute path",
+                        svc.name
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Load a manifest from a file.
     pub fn from_file(path: &str) -> Result<Manifest, ManifestError> {
         let text = std::fs::read_to_string(path)?;
-        Ok(Self::from_toml(&text)?)
+        Self::from_toml(&text)
     }
+}
+
+/// Resolve a spawn order for services: dependencies before
+/// dependents (topological sort, depth-first). `names[i]` is the
+/// service at index `i`, `deps[i]` the services it lists in
+/// `after`. Returns indices into the same order, dependencies
+/// first — the order [`Supervisor::spawn_all`] uses.
+///
+/// Errors name the problem, never panic:
+/// - a duplicate service name: `duplicate service name 'x'`;
+/// - an `after` naming a service that does not exist:
+///   `service 'a' depends on unknown service 'b'`;
+/// - a dependency cycle, named in full:
+///   `dependency cycle: a -> b -> a` (a self-dependency is a
+///   cycle of length one).
+pub fn dependency_order(names: &[String], deps: &[Vec<String>]) -> Result<Vec<usize>, String> {
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    for (i, name) in names.iter().enumerate() {
+        if index.insert(name.as_str(), i).is_some() {
+            return Err(format!("duplicate service name '{name}'"));
+        }
+    }
+    for (i, ds) in deps.iter().enumerate() {
+        for d in ds {
+            if !index.contains_key(d.as_str()) {
+                return Err(format!(
+                    "service '{}' depends on unknown service '{d}'",
+                    names[i]
+                ));
+            }
+        }
+    }
+    let mut mark: Vec<Option<Mark>> = vec![None; names.len()];
+    let mut order: Vec<usize> = Vec::with_capacity(names.len());
+    let mut stack: Vec<usize> = Vec::new();
+    for i in 0..names.len() {
+        visit(i, names, deps, &index, &mut mark, &mut stack, &mut order)?;
+    }
+    Ok(order)
+}
+
+/// DFS visit state for [`dependency_order`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    Visiting,
+    Done,
+}
+
+/// Depth-first visit for [`dependency_order`]: dependencies are
+/// pushed before the service itself (post-order), so the returned
+/// order has every dependency ahead of its dependents. `stack` is
+/// the current DFS path — meeting a `Visiting` node on it is a
+/// cycle, reported with the cycle's services in order.
+#[allow(clippy::too_many_arguments)]
+fn visit(
+    idx: usize,
+    names: &[String],
+    deps: &[Vec<String>],
+    index: &HashMap<&str, usize>,
+    mark: &mut [Option<Mark>],
+    stack: &mut Vec<usize>,
+    order: &mut Vec<usize>,
+) -> Result<(), String> {
+    if mark[idx] == Some(Mark::Done) {
+        return Ok(());
+    }
+    if mark[idx] == Some(Mark::Visiting) {
+        let pos = stack.iter().position(|&i| i == idx).unwrap_or(0);
+        let mut cycle: Vec<String> = stack[pos..].iter().map(|&i| names[i].clone()).collect();
+        cycle.push(names[idx].clone());
+        return Err(format!("dependency cycle: {}", cycle.join(" -> ")));
+    }
+    mark[idx] = Some(Mark::Visiting);
+    stack.push(idx);
+    for d in &deps[idx] {
+        visit(index[d.as_str()], names, deps, index, mark, stack, order)?;
+    }
+    stack.pop();
+    mark[idx] = Some(Mark::Done);
+    order.push(idx);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -294,5 +427,100 @@ mod tests {
     fn manifest_from_missing_file_is_io_error() {
         let err = Manifest::from_file("/nonexistent/rust-init-services.toml").unwrap_err();
         assert!(matches!(err, ManifestError::Io(_)));
+    }
+
+    // -- Dependency ordering (spec Part 1 item 1) -----------------
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn deps(list: &[&[&str]]) -> Vec<Vec<String>> {
+        list.iter()
+            .map(|ds| ds.iter().map(|s| s.to_string()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn dependency_order_puts_dependencies_first() {
+        // Manifest order is deliberately backwards: the sort, not
+        // the file, decides the spawn order.
+        let order = dependency_order(
+            &names(&["compositor", "seat-manager", "ipc-bus"]),
+            &deps(&[&["seat-manager", "ipc-bus"], &[], &[]]),
+        )
+        .unwrap();
+        // seat-manager and ipc-bus both before compositor.
+        let pos = |i: usize| order.iter().position(|&x| x == i).unwrap();
+        assert!(pos(1) < pos(0) && pos(2) < pos(0));
+        // A chain resolves in chain order.
+        let order =
+            dependency_order(&names(&["c", "b", "a"]), &deps(&[&["b"], &["a"], &[]])).unwrap();
+        assert_eq!(order, vec![2, 1, 0]);
+    }
+
+    #[test]
+    fn dependency_order_rejects_unknown_dependency() {
+        let err =
+            dependency_order(&names(&["compositor"]), &deps(&[&["seat-manager"]])).unwrap_err();
+        assert!(err.contains("compositor"), "got: {err}");
+        assert!(err.contains("seat-manager"), "got: {err}");
+        assert!(err.contains("unknown service"), "got: {err}");
+    }
+
+    #[test]
+    fn dependency_order_rejects_cycles_by_name() {
+        // Two-service cycle, named in full.
+        let err = dependency_order(&names(&["a", "b"]), &deps(&[&["b"], &["a"]])).unwrap_err();
+        assert!(err.contains("dependency cycle"), "got: {err}");
+        assert!(err.contains('a') && err.contains('b'), "got: {err}");
+        // A self-dependency is a cycle of length one.
+        let err = dependency_order(&names(&["a"]), &deps(&[&["a"]])).unwrap_err();
+        assert!(err.contains("dependency cycle: a -> a"), "got: {err}");
+    }
+
+    #[test]
+    fn dependency_order_rejects_duplicate_names() {
+        let err = dependency_order(&names(&["a", "a"]), &deps(&[&[], &[]])).unwrap_err();
+        assert!(err.contains("duplicate service name 'a'"), "got: {err}");
+    }
+
+    #[test]
+    fn manifest_rejects_unknown_dependency_and_cycle() {
+        let err = Manifest::from_toml(
+            "[[service]]\nname = \"compositor\"\nexec = \"/bin/true\"\nafter = [\"seat-manager\"]\n",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ManifestError::Validation(_)), "got: {err}");
+        assert!(err.to_string().contains("seat-manager"), "got: {err}");
+
+        let err = Manifest::from_toml(
+            "[[service]]\nname = \"a\"\nexec = \"/bin/true\"\nafter = [\"b\"]\n\
+             [[service]]\nname = \"b\"\nexec = \"/bin/true\"\nafter = [\"a\"]\n",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ManifestError::Validation(_)), "got: {err}");
+        assert!(err.to_string().contains("dependency cycle"), "got: {err}");
+    }
+
+    #[test]
+    fn manifest_rejects_relative_ready_socket() {
+        let err = Manifest::from_toml(
+            "[[service]]\nname = \"seat-manager\"\nexec = \"/bin/true\"\nready_socket = \"run/seat.sock\"\n",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ManifestError::Validation(_)), "got: {err}");
+        assert!(err.to_string().contains("ready_socket"), "got: {err}");
+    }
+
+    #[test]
+    fn manifest_accepts_ready_socket() {
+        let m = Manifest::from_toml(
+            "[[service]]\nname = \"seat-manager\"\nexec = \"/bin/true\"\nready_socket = \"/run/seat.sock\"\n\
+             [[service]]\nname = \"compositor\"\nexec = \"/bin/true\"\nafter = [\"seat-manager\"]\n",
+        )
+        .unwrap();
+        assert_eq!(m.service[0].ready_socket.as_deref(), Some("/run/seat.sock"));
+        assert!(m.service[1].ready_socket.is_none());
     }
 }

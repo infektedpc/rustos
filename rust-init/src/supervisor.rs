@@ -6,6 +6,21 @@
 //! [`Supervisor::restart_due`] when a delayed restart's deadline
 //! passes.
 //!
+//! Dependency ordering (spec Part 1 item 1, Part 2 Stage 1 →
+//! Stage 2 → Stage 3): services spawn in topological order of
+//! their `after` lists, and a service is only spawned once every
+//! service in its `after` list is *ready* — running, and, if it
+//! declares a `ready_socket`, with that socket path in existence.
+//! A service whose dependencies are not ready waits (its
+//! `waiting_on` names the blockers) instead of spawning; the
+//! supervisor re-checks on every [`Supervisor::pump`] and on a
+//! 250 ms poll while anything waits, so a dependency that becomes
+//! ready releases its dependents promptly. Waiting never wedges
+//! the supervisor: initctl keeps working and other services keep
+//! running, and a periodic log line names what is blocked. A
+//! manual `start` of a service whose dependencies are not ready
+//! fails naming the blocker instead of queueing silently.
+//!
 //! One deliberate deviation from the spec prototype: the prototype
 //! crash-loop protection blocks the whole loop with
 //! `std::thread::sleep(1s)` inside the reap. That also blocks
@@ -15,7 +30,7 @@
 //! (`next_deadline`). Same 1-second delay, same trigger — the loop
 //! stays responsive while waiting.
 
-use crate::manifest::{Capability, RestartPolicy, ServiceManifest};
+use crate::manifest::{dependency_order, Capability, RestartPolicy, ServiceManifest};
 use crate::protocol::{
     Command as ProtoCommand, RequestMsg, Response, ResponseMsg, ServiceState, ServiceStatus,
     PROTOCOL_VERSION,
@@ -28,6 +43,7 @@ use rustix::process::{wait, WaitOptions, WaitStatus};
 use std::collections::HashMap;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
@@ -38,6 +54,18 @@ pub const DEFAULT_CRASH_WINDOW: Duration = Duration::from_secs(1);
 /// How long to wait before restarting a service that crashed inside
 /// the crash window (spec: 1 second).
 pub const DEFAULT_CRASH_DELAY: Duration = Duration::from_secs(1);
+
+/// How often the supervisor re-checks readiness while any service
+/// is waiting for a dependency (a socket file appearing is not an
+/// event the poller sees, so the loop wakes on this interval
+/// instead of sleeping indefinitely). Only applies while something
+/// waits — idle, the loop still sleeps until the next signal.
+pub const DEFAULT_READINESS_POLL: Duration = Duration::from_millis(250);
+
+/// How often the "waiting for dependencies" summary log line
+/// repeats while services are blocked (a service logs once when it
+/// first starts waiting; this throttles the repeat).
+pub const WAIT_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 /// First fd number a passed capability lands on (spec Part 1 item
 /// 3). The `DeviceAccess` entries of a service, in manifest order,
@@ -76,6 +104,10 @@ pub struct ServiceConfig {
     pub args: Vec<String>,
     pub restart: RestartPolicy,
     pub after: Vec<String>,
+    /// Socket path whose existence marks this service ready once
+    /// it is running (`None` = ready as soon as it runs). See
+    /// [`Supervisor::is_ready`].
+    pub ready_socket: Option<String>,
     pub capabilities: Vec<Capability>,
 }
 
@@ -87,6 +119,7 @@ impl From<&ServiceManifest> for ServiceConfig {
             args: m.args.clone(),
             restart: m.restart,
             after: m.after.clone(),
+            ready_socket: m.ready_socket.clone(),
             capabilities: m.capabilities.clone(),
         }
     }
@@ -101,6 +134,13 @@ pub struct ManagedService {
     /// When set, the service is waiting out its crash-loop delay and
     /// must be respawned once this instant passes.
     pub restart_at: Option<Instant>,
+    /// Dependencies this service is waiting on before it can spawn
+    /// (empty when it is not waiting). Non-empty means the service
+    /// has never spawned, or exited and is waiting to respawn, and
+    /// at least one service in its `after` list is not ready.
+    /// `initctl status` reports this list; it is also what the
+    /// periodic "waiting for dependencies" log line names.
+    pub waiting_on: Vec<String>,
     /// How many times this service has been spawned.
     pub restarts: u32,
     /// True when the operator stopped this service via initctl: the
@@ -138,18 +178,46 @@ fn format_wait_status(status: WaitStatus) -> String {
 pub struct Supervisor {
     pub services: Vec<ManagedService>,
     pub pid_map: HashMap<i32, usize>,
+    /// Spawn order: dependencies before dependents (topological
+    /// sort of the `after` lists). [`Supervisor::spawn_all`] walks
+    /// this, not manifest order.
+    pub spawn_order: Vec<usize>,
     /// A service that dies sooner than this after starting is
     /// treated as crashing (default: 1 second, per the spec).
     pub crash_window: Duration,
     /// Delay before restarting a service that crashed (default: 1
     /// second, per the spec).
     pub crash_delay: Duration,
+    /// How often to re-check readiness while any service is
+    /// waiting for a dependency (default: 250 ms).
+    pub readiness_poll_interval: Duration,
+    /// When the "waiting for dependencies" summary log line last
+    /// fired, for the [`WAIT_LOG_INTERVAL`] throttle.
+    last_wait_log: Option<Instant>,
 }
 
 impl Supervisor {
     /// Build a supervisor for the given service configs. Nothing is
-    /// spawned yet — call [`Supervisor::spawn_all`].
+    /// spawned yet — call [`Supervisor::spawn_all`]. The spawn
+    /// order is resolved here (topological sort); a graph that
+    /// fails validation — only reachable by constructing configs
+    /// directly, since manifest loads validate first — logs a
+    /// warning and falls back to manifest order, and the
+    /// dependency gate in [`Supervisor::try_spawn`] still applies
+    /// (a service in a cycle simply waits, naming its blockers,
+    /// and never wedges the supervisor).
     pub fn new(configs: Vec<ServiceConfig>) -> Self {
+        let names: Vec<String> = configs.iter().map(|c| c.name.clone()).collect();
+        let deps: Vec<Vec<String>> = configs.iter().map(|c| c.after.clone()).collect();
+        let spawn_order = match dependency_order(&names, &deps) {
+            Ok(order) => order,
+            Err(e) => {
+                eprintln!(
+                    "[init] Warning: invalid dependency graph ({e}); spawning in manifest order"
+                );
+                (0..configs.len()).collect()
+            }
+        };
         Supervisor {
             services: configs
                 .into_iter()
@@ -158,6 +226,7 @@ impl Supervisor {
                     child: None,
                     last_start: None,
                     restart_at: None,
+                    waiting_on: Vec::new(),
                     restarts: 0,
                     stopped: false,
                     last_exit: None,
@@ -165,21 +234,184 @@ impl Supervisor {
                 })
                 .collect(),
             pid_map: HashMap::new(),
+            spawn_order,
             crash_window: DEFAULT_CRASH_WINDOW,
             crash_delay: DEFAULT_CRASH_DELAY,
+            readiness_poll_interval: DEFAULT_READINESS_POLL,
+            last_wait_log: None,
         }
     }
 
-    /// Build a supervisor from a parsed manifest.
+    /// Build a supervisor from a parsed manifest. The manifest
+    /// load already validated the dependency graph, so the spawn
+    /// order resolves cleanly.
     pub fn from_manifest(manifest: &crate::manifest::Manifest) -> Self {
         Self::new(manifest.service.iter().map(ServiceConfig::from).collect())
     }
 
-    /// Spawn every service once.
+    /// Spawn every service once, dependencies first. A service
+    /// whose dependencies are not ready yet does not spawn — it
+    /// waits, and [`Supervisor::release_waiting`] releases it when
+    /// they become ready.
     pub fn spawn_all(&mut self) {
-        for idx in 0..self.services.len() {
-            self.spawn(idx);
+        for idx in self.spawn_order.clone() {
+            self.try_spawn(idx);
         }
+    }
+
+    // -- Dependency ordering & readiness (spec Part 1 item 1) ------
+
+    /// Whether a service is ready to be depended on: it is running
+    /// and, if it declares a `ready_socket`, that socket path
+    /// exists. A service that has exited is never ready, even if a
+    /// stale socket file lingers — readiness is about the live
+    /// process, not the leftover file.
+    pub fn is_ready(&self, idx: usize) -> bool {
+        let svc = &self.services[idx];
+        if svc.child.is_none() {
+            return false;
+        }
+        match &svc.config.ready_socket {
+            None => true,
+            Some(path) => Path::new(path).exists(),
+        }
+    }
+
+    /// Names of `idx`'s `after` dependencies that are not ready
+    /// right now. An `after` naming a service the supervisor does
+    /// not know is reported as unready too — the supervisor never
+    /// assumes a dependency it cannot see.
+    pub fn unready_dependencies(&self, idx: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for dep_name in &self.services[idx].config.after {
+            match self.find(dep_name) {
+                None => out.push(dep_name.clone()),
+                Some(dep) if !self.is_ready(dep) => out.push(dep_name.clone()),
+                Some(_) => {}
+            }
+        }
+        out
+    }
+
+    /// Human-readable reasons for `idx`'s unready dependencies,
+    /// for log lines and error messages:
+    /// `seat-manager (not running)`,
+    /// `seat-manager (socket /run/seat.sock missing)`,
+    /// `seat-manager (unknown service)`.
+    fn describe_unready(&self, idx: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for dep_name in &self.services[idx].config.after {
+            match self.find(dep_name) {
+                None => out.push(format!("{dep_name} (unknown service)")),
+                Some(dep) => {
+                    let svc = &self.services[dep];
+                    if svc.child.is_none() {
+                        out.push(format!("{dep_name} (not running)"));
+                    } else if let Some(sock) = &svc.config.ready_socket {
+                        if !Path::new(sock).exists() {
+                            out.push(format!("{dep_name} (socket {sock} missing)"));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a service is waiting for dependencies to become
+    /// ready before it can spawn.
+    pub fn is_waiting(&self, idx: usize) -> bool {
+        !self.services[idx].waiting_on.is_empty()
+    }
+
+    /// Try to spawn one service (by index), honouring its
+    /// dependencies: if any service in its `after` list is not
+    /// ready, the service waits instead — `waiting_on` records the
+    /// blockers and a log line names them — and this returns
+    /// `false`. Otherwise it spawns (via [`Supervisor::spawn`]) and
+    /// returns whether the spawn succeeded. Waiting supersedes a
+    /// pending crash-loop delay: if a dependency is down, the delay
+    /// is moot — the service respawns when the dependency is ready
+    /// again, and the crash window re-arms on that spawn.
+    pub fn try_spawn(&mut self, idx: usize) -> bool {
+        let unready = self.unready_dependencies(idx);
+        if !unready.is_empty() {
+            let first_wait = self.services[idx].waiting_on.is_empty();
+            self.services[idx].waiting_on = unready;
+            self.services[idx].restart_at = None;
+            if first_wait {
+                let name = self.services[idx].config.name.clone();
+                let reasons = self.describe_unready(idx).join(", ");
+                eprintln!("[init] {name} waiting for dependencies: {reasons}");
+            }
+            return false;
+        }
+        self.services[idx].waiting_on = Vec::new();
+        self.spawn(idx);
+        self.is_running(idx)
+    }
+
+    /// Release every waiting service whose dependencies have all
+    /// become ready, and refresh the blocker lists of the ones
+    /// still waiting. Also fires the periodic "waiting for
+    /// dependencies" summary log (at most once per
+    /// [`WAIT_LOG_INTERVAL`]). Call this from the event loop's
+    /// steady state — it is what turns a socket file appearing
+    /// into a spawned compositor. Operator-stopped services are
+    /// never released here.
+    pub fn release_waiting(&mut self) {
+        // Walk in spawn order (dependencies first) so a service
+        // released in this pass can release its own dependents in
+        // the same pass, instead of waiting for the next poll.
+        let waiting: Vec<usize> = self
+            .spawn_order
+            .iter()
+            .copied()
+            .filter(|&i| !self.services[i].waiting_on.is_empty() && !self.services[i].stopped)
+            .collect();
+        for idx in waiting {
+            let unready = self.unready_dependencies(idx);
+            if unready.is_empty() {
+                self.services[idx].waiting_on = Vec::new();
+                self.try_spawn(idx);
+            } else {
+                self.services[idx].waiting_on = unready;
+            }
+        }
+        if self.services.iter().any(|s| !s.waiting_on.is_empty()) {
+            let now = Instant::now();
+            let due = self
+                .last_wait_log
+                .is_none_or(|t| now.duration_since(t) >= WAIT_LOG_INTERVAL);
+            if due {
+                self.last_wait_log = Some(now);
+                let parts: Vec<String> = self
+                    .services
+                    .iter()
+                    .filter(|s| !s.waiting_on.is_empty())
+                    .map(|s| format!("{} <- {}", s.config.name, s.waiting_on.join(", ")))
+                    .collect();
+                eprintln!("[init] waiting for dependencies: {}", parts.join("; "));
+            }
+        }
+    }
+
+    /// Earliest instant the event loop must wake: the next
+    /// delayed-restart deadline, or — while any service is waiting
+    /// for a dependency — one readiness-poll interval from now, so
+    /// a socket file appearing wakes the loop even though no
+    /// signal or socket event fires for it. `None` when nothing is
+    /// pending: the loop sleeps until the next signal.
+    pub fn next_wake(&self) -> Option<Instant> {
+        let mut wake = self.next_deadline();
+        if self.services.iter().any(|s| !s.waiting_on.is_empty()) {
+            let poll = Instant::now() + self.readiness_poll_interval;
+            wake = Some(match wake {
+                Some(d) => d.min(poll),
+                None => poll,
+            });
+        }
+        wake
     }
 
     /// Spawn one service (by index). A spawn failure is logged and
@@ -376,6 +608,15 @@ impl Supervisor {
         if !should_restart {
             return;
         }
+        // Dependencies gate the respawn: if a dependency is not
+        // ready (it died, or its socket is gone), this service
+        // waits for it instead of respawning into a broken setup —
+        // `release_waiting` respawns it when the dependency is
+        // ready again.
+        if !self.unready_dependencies(idx).is_empty() {
+            self.try_spawn(idx);
+            return;
+        }
         // Crash-loop protection: a service that died inside the
         // crash window gets a delayed restart, not an immediate one.
         if let Some(started) = last_start {
@@ -389,7 +630,9 @@ impl Supervisor {
     }
 
     /// Spawn every service whose crash-loop delay has expired.
-    /// Operator-stopped services are never respawned here.
+    /// Operator-stopped services are never respawned here. A due
+    /// service whose dependencies are not ready waits instead
+    /// (via [`Supervisor::try_spawn`]).
     pub fn restart_due(&mut self) {
         let now = Instant::now();
         let due: Vec<usize> = self
@@ -402,21 +645,23 @@ impl Supervisor {
             .map(|(i, _)| i)
             .collect();
         for idx in due {
-            self.spawn(idx);
+            self.try_spawn(idx);
         }
     }
 
-    /// Reap exited children, then spawn any due delayed restarts.
-    /// One call for the event loop's steady state.
+    /// Reap exited children, spawn any due delayed restarts, and
+    /// release any waiting services whose dependencies have become
+    /// ready. One call for the event loop's steady state.
     pub fn pump(&mut self) {
         self.reap_children();
         self.restart_due();
+        self.release_waiting();
     }
 
     /// Terminate every running service (SIGKILL, then wait so no
-    /// zombie is left) and clear all pending restarts. This is the
-    /// shutdown path the tests exercise — the actual reboot syscall
-    /// is the binary's job, after this returns.
+    /// zombie is left) and clear all pending restarts and waits.
+    /// This is the shutdown path the tests exercise — the actual
+    /// reboot syscall is the binary's job, after this returns.
     pub fn shutdown(&mut self) {
         for svc in &mut self.services {
             if let Some(child) = svc.child.as_mut() {
@@ -425,6 +670,7 @@ impl Supervisor {
             }
             svc.child = None;
             svc.restart_at = None;
+            svc.waiting_on = Vec::new();
         }
         self.pid_map.clear();
     }
@@ -437,11 +683,14 @@ impl Supervisor {
     }
 
     /// One service's status snapshot, for `initctl status`.
+    /// `Waiting` covers both the crash-loop delay and waiting for
+    /// dependencies — the two are told apart by `waiting_on`,
+    /// which names the blockers (empty for a crash-loop wait).
     pub fn service_status(&self, idx: usize) -> ServiceStatus {
         let svc = &self.services[idx];
         let state = if svc.child.is_some() {
             ServiceState::Running
-        } else if svc.restart_at.is_some() {
+        } else if !svc.waiting_on.is_empty() || svc.restart_at.is_some() {
             ServiceState::Waiting
         } else {
             ServiceState::Stopped
@@ -454,6 +703,7 @@ impl Supervisor {
             // status reports respawns after that first start.
             restarts: svc.restarts.saturating_sub(1),
             last_exit: svc.last_exit.clone(),
+            waiting_on: svc.waiting_on.clone(),
         }
     }
 
@@ -465,7 +715,12 @@ impl Supervisor {
     }
 
     /// Spawn a stopped service by name. Errors if there is no such
-    /// service, if it is already running, or if the spawn fails.
+    /// service, if it is already running, or if the spawn fails. A
+    /// manual start is synchronous and fails fast: if a dependency
+    /// is not ready, this errors naming the blocker instead of
+    /// queueing the service as waiting — start the dependency
+    /// first, then this service. (Automatic supervision waits;
+    /// manual commands do not.)
     pub fn start_service(&mut self, name: &str) -> Result<(), String> {
         let idx = self
             .find(name)
@@ -473,12 +728,24 @@ impl Supervisor {
         if self.is_running(idx) {
             return Err(format!("service '{name}' is already running"));
         }
+        let unready = self.describe_unready(idx);
+        if !unready.is_empty() {
+            return Err(format!(
+                "service '{name}' cannot start: waiting for {}",
+                unready.join(", ")
+            ));
+        }
         // A manual start cancels any pending crash-loop delay and
         // clears the operator-stopped flag before spawning.
         self.services[idx].restart_at = None;
+        self.services[idx].waiting_on = Vec::new();
         self.services[idx].stopped = false;
         self.spawn(idx);
         if self.is_running(idx) {
+            // A dependency that just became ready may have been
+            // holding other services back — release them now
+            // instead of waiting for the next poll.
+            self.release_waiting();
             Ok(())
         } else {
             Err(self.services[idx]
@@ -491,7 +758,16 @@ impl Supervisor {
     /// Terminate a running service by name and mark it stopped, so
     /// the restart policy does not respawn it. Errors if there is
     /// no such service or if it is not running. Cancelling a pending
-    /// crash-loop delay counts as stopping it.
+    /// crash-loop delay counts as stopping it, and so does
+    /// cancelling a pending wait for dependencies.
+    ///
+    /// Stopping a service does **not** stop its dependents: they
+    /// keep running — they already hold their fds and handles, and
+    /// killing them would be destructive and surprising. What
+    /// changes is readiness: if a dependent exits while its
+    /// dependency is down, it waits instead of respawning, and
+    /// `release_waiting` brings it back when the dependency is
+    /// ready again.
     pub fn stop_service(&mut self, name: &str) -> Result<(), String> {
         let idx = self
             .find(name)
@@ -519,13 +795,23 @@ impl Supervisor {
             self.services[idx].stopped = true;
             println!("[init] Stopped service: {name} (was waiting to restart)");
             Ok(())
+        } else if !self.services[idx].waiting_on.is_empty() {
+            // Cancelling a wait for dependencies counts as
+            // stopping: the service stays down until an operator
+            // starts it again (and a manual start still requires
+            // its dependencies to be ready).
+            self.services[idx].waiting_on = Vec::new();
+            self.services[idx].stopped = true;
+            println!("[init] Stopped service: {name} (was waiting for dependencies)");
+            Ok(())
         } else {
             Err(format!("service '{name}' is not running"))
         }
     }
 
     /// Stop (if running) then start a service by name. Restarting
-    /// a stopped service just starts it.
+    /// a stopped service just starts it. The start half is a manual
+    /// start, so it still fails if a dependency is not ready.
     pub fn restart_service(&mut self, name: &str) -> Result<(), String> {
         let idx = self
             .find(name)

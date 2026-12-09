@@ -15,8 +15,12 @@
 //! line per service:
 //!
 //! ```text
-//! sleeper running pid=1234 restarts=0 last_exit=-
-//! ```
+//! sleeper running pid=1234 restarts=0 last_exit=- waiting_on=-
+//! compositor waiting pid=- restarts=0 last_exit=- waiting_on=seat-manager
+//!
+//! `waiting_on` names the dependencies a waiting service is
+//! blocked on (`-` when it waits for nothing — a service waiting
+//! out its crash-loop delay, or one that is running or stopped).
 
 use rust_init::control::{read_reply_frame, DEFAULT_SOCKET_PATH};
 use rust_init::protocol::{encode_frame, Command, RequestMsg, Response};
@@ -114,14 +118,20 @@ fn main() {
                     .map(|p| p.to_string())
                     .unwrap_or_else(|| "-".to_string());
                 let last_exit = svc.last_exit.as_deref().unwrap_or("-");
+                let waiting_on = if svc.waiting_on.is_empty() {
+                    "-".to_string()
+                } else {
+                    svc.waiting_on.join(",")
+                };
                 let _ = writeln!(
                     out,
-                    "{} {} pid={} restarts={} last_exit={}",
+                    "{} {} pid={} restarts={} last_exit={} waiting_on={}",
                     svc.name,
                     svc.state.as_str(),
                     pid,
                     svc.restarts,
-                    last_exit
+                    last_exit,
+                    waiting_on
                 );
             }
         }

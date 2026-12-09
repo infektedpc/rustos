@@ -12,7 +12,12 @@
 use serde::{Deserialize, Serialize};
 
 /// Protocol version. Every request and every reply carries it.
-pub const PROTOCOL_VERSION: u8 = 1;
+///
+/// Version 2: `ServiceStatus` gained `waiting_on` (dependency
+/// ordering) — a version-1 client would mis-decode the longer
+/// status record, so the version bump makes that a clean error
+/// instead of silent garbage.
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Largest accepted frame (length prefix + payload). A service list
 /// is a handful of small records, so 64 KiB is far more than any
@@ -82,6 +87,11 @@ pub struct ServiceStatus {
     /// How the service last exited, if it has exited
     /// ("exit code 1", "killed by signal 15", ...).
     pub last_exit: Option<String>,
+    /// Dependencies this service is waiting on before it can
+    /// spawn (empty when it is not waiting for anything). Only
+    /// meaningful with `state == Waiting` — a service waiting out
+    /// its crash-loop delay reports an empty list.
+    pub waiting_on: Vec<String>,
 }
 
 /// The server's answer to one command.
@@ -177,6 +187,7 @@ mod tests {
                 pid: Some(1234),
                 restarts: 2,
                 last_exit: Some("exit code 1".to_string()),
+                waiting_on: vec![],
             },
             ServiceStatus {
                 name: "quiet".to_string(),
@@ -184,6 +195,15 @@ mod tests {
                 pid: None,
                 restarts: 0,
                 last_exit: None,
+                waiting_on: vec![],
+            },
+            ServiceStatus {
+                name: "compositor".to_string(),
+                state: ServiceState::Waiting,
+                pid: None,
+                restarts: 0,
+                last_exit: None,
+                waiting_on: vec!["seat-manager".to_string()],
             },
         ]
     }

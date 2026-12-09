@@ -28,6 +28,16 @@ kernel, so it builds and tests on an ordinary Linux host.
   the fd down at a fixed number (fds 3, 4, 5, ... in manifest
   order). A missing device fails that service's spawn with a clear
   error, never PID 1.
+- **Dependency ordering & readiness** — services spawn in
+  topological order of their `after` lists, and a service is only
+  released once every service in its `after` list is *ready*:
+  running, and — if it declares a `ready_socket` — with that
+  socket path in existence. A service whose dependencies are not
+  ready waits (see `initctl status`) instead of spawning; the
+  supervisor re-checks every 250 ms while anything waits, and a
+  periodic log line names what is blocked. Waiting never wedges
+  the supervisor: initctl keeps working and other services keep
+  running.
 - **initctl control socket** — a Unix-domain socket
   (`/run/rust-init.sock` by default) serving binary `start` /
   `stop` / `restart` / `status` commands on the same
@@ -43,7 +53,9 @@ kernel, so it builds and tests on an ordinary Linux host.
 
 - `src/lib.rs` — crate root.
 - `src/manifest.rs` — TOML service manifests (`[[service]]` tables:
-  `name`, `exec`, `args`, `after`, `restart`, `capabilities`).
+  `name`, `exec`, `args`, `after`, `ready_socket`, `restart`,
+  `capabilities`) + the dependency-graph validation and
+  topological sort.
 - `src/mounts.rs` — Stage 0 mount table + `mount_virtual_filesystems`.
 - `src/protocol.rs` — versioned postcard control messages + the
   length-prefixed framing (protocol version 1).
@@ -56,7 +68,9 @@ kernel, so it builds and tests on an ordinary Linux host.
   `request_device_fd` client.
 - `src/signals.rs` — signalfd setup, draining, and signal → action mapping.
 - `src/supervisor.rs` — `Supervisor`: spawn, reap, restart policies,
-  crash-loop delay, shutdown, capability fd passing at spawn, plus
+  crash-loop delay, shutdown, capability fd passing at spawn,
+  dependency ordering & readiness (`after` enforcement,
+  `ready_socket`, waiting state, 250 ms readiness poll), plus
   the initctl control API (`start_service` / `stop_service` /
   `restart_service` / `handle_command`).
 - `src/main.rs` — the PID 1 binary: mounts, signalfd, poller loop,
@@ -74,6 +88,13 @@ kernel, so it builds and tests on an ordinary Linux host.
 
 ```toml
 [[service]]
+name = "seat-manager"
+exec = "rust-seat"
+args = ["--gpu", "/dev/dri/card0"]
+restart = "Always"
+ready_socket = "/run/seat.sock"
+
+[[service]]
 name = "compositor"
 exec = "/bin/my-compositor"
 after = ["seat-manager"]
@@ -81,13 +102,69 @@ restart = "OnFailure"
 capabilities = ["DeviceAccess(/dev/dri/card0)"]
 ```
 
-`after` is recorded for dependency ordering (a later piece);
-services currently spawn in manifest order. `capabilities` are
-**enforced** (spec Part 1 item 3) — see below. A malformed
-capability entry (`DeviceAccess()` empty, unbalanced parens, a
-relative path, or an empty string) fails the whole manifest load
-with the bad entry named, so the supervisor never starts with a
-capability it cannot honour.
+`after` is **enforced** (spec Part 1 item 1 + Part 2 Stage 1 →
+Stage 2 → Stage 3) — see the ordering section below.
+`capabilities` are **enforced** (spec Part 1 item 3) — see below.
+A malformed capability entry (`DeviceAccess()` empty, unbalanced
+parens, a relative path, or an empty string) fails the whole
+manifest load with the bad entry named, so the supervisor never
+starts with a capability it cannot honour. The same goes for the
+dependency graph: an `after` naming an unknown service, a
+dependency cycle (named in full, e.g. `dependency cycle: a -> b
+-> a`), a duplicate service name, or a relative `ready_socket`
+path each reject the whole load. A rejected manifest never kills
+PID 1 — the binary logs the reason and falls back to its
+built-in services.
+
+## Dependency ordering & readiness
+
+The race this fixes: the compositor asking the seat daemon for a
+GPU fd before the daemon has created its socket. Two rules:
+
+1. **Order.** Services spawn in topological order of their
+   `after` lists (resolved at manifest load), not in manifest
+   order. Listing the compositor first in the file still spawns
+   the seat manager first.
+2. **Readiness, not just "started".** A service is *ready* when
+   it is running and — if it declares `ready_socket` — that
+   socket path exists. `ready_socket` is declared by the service
+   that becomes ready (the seat daemon declares
+   `ready_socket = "/run/seat.sock"`), and its dependents list
+   it in `after`. A service with no `ready_socket` is ready as
+   soon as it is running. A service that has exited is never
+   ready, even if a stale socket file lingers.
+
+A service whose dependencies are not ready **waits** instead of
+spawning: `initctl status` shows `waiting` with `waiting_on`
+naming the blockers, the log gets one line when it first starts
+waiting (`compositor waiting for dependencies: seat-manager
+(socket /run/seat.sock missing)`) and a summary every 5 seconds
+while it waits. Waiting is indefinite — there is no timeout —
+and it never wedges the supervisor: initctl keeps answering,
+other services keep running, and the event loop wakes every
+250 ms while anything waits to re-check (a socket file appearing
+is not an event the poller sees, so the loop polls for it;
+idle, with nothing waiting, the loop still sleeps until the
+next signal).
+
+Three operator rules, all deliberate:
+
+- **Manual `start` fails fast.** `initctl start` of a service
+  whose dependencies are not ready errors naming the blocker
+  (`service 'compositor' cannot start: waiting for
+  seat-manager (not running)`) instead of queueing silently.
+  Automatic supervision waits; manual commands do not. Start
+  the dependency first, then the dependent.
+- **Manual `stop` does not cascade.** Stopping a service does
+  not stop its dependents — they keep running with the fds and
+  handles they already hold. What changes is readiness: if a
+  dependent exits while its dependency is down, it waits instead
+  of respawning, and it comes back on its own when the
+  dependency is ready again.
+- **Waiting supersedes the crash delay.** If a service crashes
+  while a dependency is down, it waits for the dependency
+  rather than serving out its 1-second crash-loop delay; the
+  crash window re-arms on the respawn.
 
 ## Capabilities — what is enforced, and the boundary
 
@@ -229,18 +306,27 @@ initctl [--socket <path>] status
 `status` prints one line per service:
 
 ```text
-sleeper running pid=1234 restarts=0 last_exit=-
-sleeper stopped pid=- restarts=0 last_exit=signal: 9 (SIGKILL)
+sleeper running pid=1234 restarts=0 last_exit=- waiting_on=-
+compositor waiting pid=- restarts=0 last_exit=- waiting_on=seat-manager
+sleeper stopped pid=- restarts=0 last_exit=signal: 9 (SIGKILL) waiting_on=-
 ```
+
+`waiting_on` names the dependencies a waiting service is blocked
+on (`-` when it waits for nothing — a service waiting out its
+crash-loop delay, or one that is running or stopped).
 
 `stop` terminates the service and marks it stopped, so the
 restart policy does not respawn it; `start` brings it back under
-a new pid. Exit code 0 on success, non-zero with the server's
-error message on failure (unknown service, already running, not
-running). The protocol is versioned postcard (version 1) over a
-length-prefixed frame; a bad frame, a wrong version, or an
-unknown service earns an `Err` reply, never a crash — and the
-server stays up afterwards.
+a new pid. Stopping a service does not stop its dependents (see
+the ordering section); starting one whose dependencies are not
+ready fails naming the blocker. Exit code 0 on success, non-zero
+with the server's error message on failure (unknown service,
+already running, not running). The protocol is versioned postcard
+(version 2 — version 1 did not carry `waiting_on` in the status
+record; a version-1 client gets a clean version error instead of
+garbage) over a length-prefixed frame; a bad frame, a wrong
+version, or an unknown service earns an `Err` reply, never a
+crash — and the server stays up afterwards.
 
 ## Running (smoke test on a dev host)
 
@@ -293,6 +379,19 @@ It never reboots unless it really is PID 1 — see the deviations.
   and the seat request parser rejects empty / over-long /
   non-UTF-8 requests; the DRM/input ioctls fail gracefully
   (ENOTTY) on a non-device instead of panicking.
+- Dependency ordering, end to end: the real `rust-seat` binary,
+  delayed a second by a shell wrapper so its socket appears
+  late — the compositor reports `waiting` with
+  `waiting_on=seat-manager` until the socket exists, then spawns
+  on its own; a dependency whose socket never appears blocks its
+  dependent indefinitely while initctl keeps answering and an
+  independent service keeps running (and a manual start of the
+  blocked dependent fails naming the blocker); stopping the seat
+  daemon leaves the compositor running, and a compositor that
+  exits while the seat is down waits instead of respawning, then
+  comes back under a new pid when the seat returns. The manifest
+  rejects unknown dependencies, cycles (named in full),
+  duplicate names, and relative `ready_socket` paths.
 
 The real mount function is deliberately *not* tested: it mutates
 the mount namespace of the test process (as root it would stack
@@ -301,8 +400,8 @@ tested instead; the real mounts run only as PID 1.
 
 ## Deviations from the spec prototype
 
-Six in the PID 1 prototype, plus four in the seat layer, all
-deliberate and documented in the code:
+Six in the PID 1 prototype, plus four in the seat layer, plus
+one protocol bump, all deliberate and documented in the code:
 
 1. **`rustix::signal::signalfd` does not exist.** rustix does not
    implement signalfd at all (`not_implemented!` in both rustix
@@ -362,11 +461,14 @@ deliberate and documented in the code:
     clean teardown. There is no VT-switch session state machine
     yet — `drop_drm_master` / `revoke_input` run at shutdown,
     not on a VT switch.
+11. **The control protocol is version 2.** Version 1's
+    `ServiceStatus` had no `waiting_on` field; adding it changes
+    the postcard wire layout, so the version bumped (and the old
+    client gets a clean version error) instead of silently
+    mis-decoding.
 
 ## What is NOT here yet (spec's "next" list)
 
-- Dependency ordering & readiness (wait until seatd creates its
-  Unix socket before spawning the compositor).
 - True sandboxing: the capability model passes handles down but
   does not stop a service from opening other devices itself
   (mount namespaces, seccomp, dropping privileges).

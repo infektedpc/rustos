@@ -25,6 +25,7 @@ fn config(name: &str, exec: &str, args: &[&str], restart: RestartPolicy) -> Serv
         args: args.iter().map(|s| s.to_string()).collect(),
         restart,
         after: vec![],
+        ready_socket: None,
         capabilities: vec![],
     }
 }

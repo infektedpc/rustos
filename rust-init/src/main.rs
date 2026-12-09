@@ -39,6 +39,7 @@ fn default_services() -> Vec<ServiceConfig> {
             args: vec!["-g".to_string(), "video".to_string()],
             restart: RestartPolicy::Always,
             after: vec![],
+            ready_socket: None,
             capabilities: vec![],
         },
         ServiceConfig {
@@ -47,6 +48,7 @@ fn default_services() -> Vec<ServiceConfig> {
             args: vec![],
             restart: RestartPolicy::OnFailure,
             after: vec!["seat-manager".to_string()],
+            ready_socket: None,
             capabilities: vec![],
         },
     ]
@@ -146,10 +148,12 @@ fn main() {
 
     while running {
         events.clear();
-        // Wait until a signal arrives, or until the next delayed
-        // restart is due — zero CPU usage while idle.
+        // Wait until a signal arrives, until the next delayed
+        // restart is due, or until the next readiness re-check
+        // while any service waits for a dependency — zero CPU
+        // usage while idle.
         let timeout = supervisor
-            .next_deadline()
+            .next_wake()
             .map(|d| d.saturating_duration_since(Instant::now()));
         if let Err(e) = poller.wait(&mut events, timeout) {
             eprintln!("[init] Poller wait error: {e:?}");
@@ -187,9 +191,11 @@ fn main() {
             }
         }
 
-        // Delayed restarts whose deadline passed — including wakeups
-        // where only the timeout expired.
+        // Delayed restarts whose deadline passed, and waiting
+        // services whose dependencies have become ready —
+        // including wakeups where only the timeout expired.
         supervisor.restart_due();
+        supervisor.release_waiting();
     }
 
     // Step 5: Clean shutdown.

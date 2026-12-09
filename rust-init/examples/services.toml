@@ -18,6 +18,10 @@ name = "seat-manager"
 exec = "rust-seat"
 args = ["--gpu", "/dev/dri/card0", "--input", "/dev/input/event0"]
 restart = "Always"
+# The seat daemon is ready once its socket exists — the
+# compositor below waits for that, not just for the daemon to
+# have been spawned (dependency ordering & readiness).
+ready_socket = "/run/seat.sock"
 
 [[service]]
 name = "compositor"

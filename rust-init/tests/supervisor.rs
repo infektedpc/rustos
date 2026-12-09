@@ -58,6 +58,7 @@ fn config_with_caps(
         args: args.iter().map(|s| s.to_string()).collect(),
         restart,
         after: vec![],
+        ready_socket: None,
         capabilities,
     }
 }
@@ -69,6 +70,27 @@ fn config(name: &str, exec: &str, args: &[&str], restart: RestartPolicy) -> Serv
         args: args.iter().map(|s| s.to_string()).collect(),
         restart,
         after: vec![],
+        ready_socket: None,
+        capabilities: vec![],
+    }
+}
+
+/// Like `config`, but with an `after` list and a `ready_socket`.
+fn config_dep(
+    name: &str,
+    exec: &str,
+    args: &[&str],
+    restart: RestartPolicy,
+    after: &[&str],
+    ready_socket: Option<&str>,
+) -> ServiceConfig {
+    ServiceConfig {
+        name: name.to_string(),
+        exec: exec.to_string(),
+        args: args.iter().map(|s| s.to_string()).collect(),
+        restart,
+        after: after.iter().map(|s| s.to_string()).collect(),
+        ready_socket: ready_socket.map(|s| s.to_string()),
         capabilities: vec![],
     }
 }
@@ -418,5 +440,238 @@ fn directory_capability_fails_spawn_cleanly() {
         err.contains("cannot open device"),
         "spawn error must name the failure: {err}"
     );
+    sup.shutdown();
+}
+
+// -- Dependency ordering & readiness (spec Part 1 item 1) --------
+//
+// A service in another service's `after` list must be *ready*
+// before the dependent spawns: running, and — if it declares a
+// `ready_socket` — with that socket path in existence. The fake
+// seat daemon here is the real `rust-seat` binary, delayed by a
+// shell wrapper so its socket appears a second after spawn.
+
+/// Pump until service `idx` is running, or panic after `timeout`.
+fn wait_until_running(sup: &mut Supervisor, idx: usize, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !sup.is_running(idx) {
+        if std::time::Instant::now() > deadline {
+            sup.shutdown();
+            panic!("service {idx} did not start within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        sup.pump();
+    }
+}
+
+#[test]
+fn spawn_order_follows_after_not_manifest_order() {
+    let _guard = lock();
+    // The manifest lists the compositor FIRST — the sort, not the
+    // file, decides the spawn order.
+    let mut sup = Supervisor::new(vec![
+        config_dep(
+            "compositor",
+            "/bin/sleep",
+            &["60"],
+            RestartPolicy::Never,
+            &["seat-manager"],
+            None,
+        ),
+        config_dep(
+            "seat-manager",
+            "/bin/sleep",
+            &["60"],
+            RestartPolicy::Never,
+            &[],
+            None,
+        ),
+    ]);
+    fast(&mut sup);
+    sup.spawn_all();
+    assert!(sup.is_running(0) && sup.is_running(1), "both should spawn");
+    // The dependency started first, even though it is second in
+    // the manifest.
+    let seat_start = sup.services[1].last_start.unwrap();
+    let comp_start = sup.services[0].last_start.unwrap();
+    assert!(
+        seat_start <= comp_start,
+        "seat-manager must spawn before its dependent"
+    );
+    sup.shutdown();
+}
+
+#[test]
+fn dependent_spawns_only_after_dependency_is_ready() {
+    let _guard = lock();
+    let sock = unique_path("seat.sock");
+    let seat_bin = env!("CARGO_BIN_EXE_rust-seat");
+    // The seat daemon starts a second late: the shell wrapper
+    // sleeps before exec'ing rust-seat, so its socket does not
+    // exist at spawn time.
+    let delayed = format!(
+        "sleep 1; exec {seat_bin} --socket {} --gpu /dev/null",
+        sock.display()
+    );
+    let mut sup = Supervisor::new(vec![
+        config_dep(
+            "seat-manager",
+            "/bin/sh",
+            &["-c", &delayed],
+            RestartPolicy::Never,
+            &[],
+            Some(sock.to_str().unwrap()),
+        ),
+        config_dep(
+            "compositor",
+            "/bin/sleep",
+            &["60"],
+            RestartPolicy::Never,
+            &["seat-manager"],
+            None,
+        ),
+    ]);
+    fast(&mut sup);
+    sup.spawn_all();
+    // The seat daemon (shell) is running, but its socket does not
+    // exist yet — so the compositor must be waiting, not running.
+    assert!(sup.is_running(0), "seat-manager should be running");
+    assert!(
+        !sup.is_running(1),
+        "compositor must wait for the seat socket"
+    );
+    assert!(sup.is_waiting(1), "compositor should report waiting");
+    assert_eq!(sup.services[1].waiting_on, vec!["seat-manager".to_string()]);
+    // Once the socket appears (after the 1s sleep), the compositor
+    // spawns on its own — no operator action.
+    wait_until_running(&mut sup, 1, Duration::from_secs(5));
+    assert!(sup.is_running(0), "seat-manager should still be running");
+    assert!(!sup.is_waiting(1), "compositor should no longer be waiting");
+    assert_eq!(sup.services[1].restarts, 1);
+    let _ = std::fs::remove_file(&sock);
+    sup.shutdown();
+}
+
+#[test]
+fn never_ready_dependency_blocks_without_wedging() {
+    let _guard = lock();
+    let never_sock = unique_path("never.sock");
+    let mut sup = Supervisor::new(vec![
+        config_dep(
+            "seat-manager",
+            "/bin/sleep",
+            &["60"],
+            RestartPolicy::Never,
+            &[],
+            Some(never_sock.to_str().unwrap()),
+        ),
+        config_dep(
+            "compositor",
+            "/bin/sleep",
+            &["60"],
+            RestartPolicy::Never,
+            &["seat-manager"],
+            None,
+        ),
+        config("independent", "/bin/sleep", &["60"], RestartPolicy::Never),
+    ]);
+    fast(&mut sup);
+    sup.spawn_all();
+    // The dependency runs, but its socket never appears — the
+    // dependent waits forever, the independent service runs.
+    assert!(sup.is_running(0), "seat-manager should be running");
+    assert!(!sup.is_running(1), "compositor must never spawn");
+    assert!(sup.is_waiting(1), "compositor should report waiting");
+    assert!(sup.is_running(2), "independent service must run");
+    // initctl keeps working while the dependent waits: status
+    // answers, and the independent service can be stopped and
+    // started again.
+    use rust_init::protocol::{Command, RequestMsg, Response, ServiceState};
+    let status =
+        |sup: &mut Supervisor| match sup.handle_command(&RequestMsg::new(Command::Status)).result {
+            Response::Status { services } => services,
+            other => panic!("status should answer Status, got {other:?}"),
+        };
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(100));
+        sup.pump();
+        let services = status(&mut sup);
+        assert_eq!(services[1].state, ServiceState::Waiting);
+        assert_eq!(services[1].waiting_on, vec!["seat-manager".to_string()]);
+        assert_eq!(services[2].state, ServiceState::Running);
+    }
+    assert!(!sup.is_running(1), "compositor must still be waiting");
+    sup.stop_service("independent").unwrap();
+    assert!(!sup.is_running(2));
+    sup.start_service("independent").unwrap();
+    assert!(sup.is_running(2));
+    // A manual start of the blocked dependent fails fast, naming
+    // the blocker — it does not queue silently.
+    let err = sup.start_service("compositor").unwrap_err();
+    assert!(
+        err.contains("seat-manager"),
+        "start error must name the blocker: {err}"
+    );
+    assert!(!sup.is_running(1));
+    sup.shutdown();
+}
+
+#[test]
+fn stop_dependency_keeps_dependent_running_and_respawn_waits() {
+    let _guard = lock();
+    let sock = unique_path("seat.sock");
+    let seat_bin = env!("CARGO_BIN_EXE_rust-seat");
+    let mut sup = Supervisor::new(vec![
+        config_dep(
+            "seat-manager",
+            seat_bin,
+            &["--socket", sock.to_str().unwrap(), "--gpu", "/dev/null"],
+            RestartPolicy::Always,
+            &[],
+            Some(sock.to_str().unwrap()),
+        ),
+        config_dep(
+            "compositor",
+            "/bin/sleep",
+            &["60"],
+            RestartPolicy::Always,
+            &["seat-manager"],
+            None,
+        ),
+    ]);
+    fast(&mut sup);
+    sup.spawn_all();
+    wait_until_running(&mut sup, 1, Duration::from_secs(5));
+    let first_comp = sup.child_pid(1).unwrap();
+    // Stopping the seat daemon does NOT stop the compositor — it
+    // keeps running with the fds it already holds.
+    sup.stop_service("seat-manager").unwrap();
+    assert!(!sup.is_running(0), "seat-manager should be stopped");
+    assert!(sup.is_running(1), "compositor must keep running");
+    assert_eq!(sup.child_pid(1), Some(first_comp));
+    // But if the compositor now exits, it waits instead of
+    // respawning into a seat-less setup.
+    kill(first_comp);
+    std::thread::sleep(Duration::from_millis(100));
+    sup.pump();
+    assert!(
+        !sup.is_running(1),
+        "compositor must not respawn without its seat"
+    );
+    assert!(sup.is_waiting(1));
+    assert_eq!(sup.services[1].waiting_on, vec!["seat-manager".to_string()]);
+    // A manual start also fails while the seat is down.
+    let err = sup.start_service("compositor").unwrap_err();
+    assert!(err.contains("seat-manager"), "got: {err}");
+    // Start the seat daemon again: the compositor respawns on its
+    // own once the socket is back.
+    sup.start_service("seat-manager").unwrap();
+    wait_until_running(&mut sup, 1, Duration::from_secs(5));
+    assert_ne!(
+        sup.child_pid(1),
+        Some(first_comp),
+        "compositor should respawn under a new pid"
+    );
+    let _ = std::fs::remove_file(&sock);
     sup.shutdown();
 }
