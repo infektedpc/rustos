@@ -7,11 +7,24 @@
 # The seat-manager here is `rust-seat`, the seat daemon in this
 # repo: it opens the GPU + input nodes itself and serves their fds
 # over its socket, so it needs no capabilities. The compositor
-# instead receives its GPU fd directly from PID 1 via a
-# `DeviceAccess` capability — the other half of the model. (On a
-# dev host without /dev/dri/card0 the compositor fails to start
-# with a clear "cannot open device" error; that is the intended
-# behaviour — a missing device fails the spawn, never PID 1.)
+# instead asks the seat daemon for its fds: each `SeatAccess(name)`
+# capability is fulfilled by the supervisor at spawn time, which
+# requests the named device over the seat socket and passes the
+# received fd down (fds 3, 4, 5, ... in manifest order, alongside
+# any `DeviceAccess` entries). The seat socket is `/run/seat.sock`
+# by default — the top-level `seat_socket` field below, or the
+# `--seat-socket` flag, points it elsewhere.
+#
+# The `after` + `ready_socket` ordering is what makes this safe:
+# the compositor only spawns once the seat daemon is running *and*
+# its socket exists, so the seat request at spawn time cannot race
+# the daemon's startup. (On a dev host without /dev/dri/card0 the
+# seat daemon still starts — the missing GPU is a warning, and the
+# compositor's spawn then fails with a clear "seat device 'gpu' is
+# unavailable" error; that is the intended behaviour — a missing
+# device fails the spawn, never PID 1.)
+
+seat_socket = "/run/seat.sock"
 
 [[service]]
 name = "seat-manager"
@@ -28,4 +41,4 @@ name = "compositor"
 exec = "/bin/my-compositor"
 after = ["seat-manager"]
 restart = "OnFailure"
-capabilities = ["DeviceAccess(/dev/dri/card0)"]
+capabilities = ["SeatAccess(gpu)", "SeatAccess(input0)"]

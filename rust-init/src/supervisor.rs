@@ -35,8 +35,9 @@ use crate::protocol::{
     Command as ProtoCommand, RequestMsg, Response, ResponseMsg, ServiceState, ServiceStatus,
     PROTOCOL_VERSION,
 };
+use crate::seat::{request_device_fd, DEFAULT_SEAT_SOCKET_PATH};
 use nix::fcntl::{fcntl, FcntlArg, FdFlag};
-use rustix::fd::{AsRawFd, OwnedFd};
+use rustix::fd::OwnedFd;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{wait, WaitOptions, WaitStatus};
@@ -68,27 +69,47 @@ pub const DEFAULT_READINESS_POLL: Duration = Duration::from_millis(250);
 pub const WAIT_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 /// First fd number a passed capability lands on (spec Part 1 item
-/// 3). The `DeviceAccess` entries of a service, in manifest order,
-/// are passed down at fds 3, 4, 5, ... — fds 0/1/2 stay stdio.
-/// `Other` capabilities take no fd and do not consume a number.
+/// 3). The capability entries of a service that take an fd — both
+/// `DeviceAccess` and `SeatAccess` — in manifest order, are passed
+/// down at fds 3, 4, 5, ... — fds 0/1/2 stay stdio. `Other`
+/// capabilities take no fd and do not consume a number.
 pub const FIRST_CAPABILITY_FD: RawFd = 3;
 
-/// Open every `DeviceAccess` capability, in manifest order, and
-/// return the fds in that order — the child receives them at
+/// Resolve every capability that takes an fd, in manifest order,
+/// and return the fds in that order — the child receives them at
 /// [`FIRST_CAPABILITY_FD`], `+1`, `+2`, ... `Other` capabilities
-/// take no fd. Devices are opened read-write with CLOEXEC: the
-/// originals close on exec, only the `dup2`'d targets survive (see
-/// `spawn`). The first open failure aborts the whole list, naming
-/// the device — a missing device is a spawn failure, never a panic
-/// and never PID 1's death.
-fn open_capability_fds(capabilities: &[Capability]) -> Result<Vec<OwnedFd>, String> {
+/// take no fd. `DeviceAccess` entries are opened read-write with
+/// CLOEXEC: the originals close on exec, only the `dup2`'d targets
+/// survive (see `spawn`). `SeatAccess` entries are fulfilled by
+/// asking the seat daemon for the named device over
+/// `seat_socket_path` (SCM_RIGHTS) — the daemon must be up and
+/// serving the device, which is what the `after` + `ready_socket`
+/// ordering is for. The first failure aborts the whole list,
+/// naming the device (and the seat socket for a seat failure) — a
+/// missing device, a down seat daemon, or an unknown seat device
+/// is a spawn failure, never a panic and never PID 1's death.
+fn open_capability_fds(
+    capabilities: &[Capability],
+    seat_socket_path: &str,
+) -> Result<Vec<OwnedFd>, String> {
     let mut fds = Vec::new();
     for cap in capabilities {
-        if let Capability::DeviceAccess(path) = cap {
-            match rustix::fs::open(path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()) {
-                Ok(fd) => fds.push(fd),
-                Err(e) => return Err(format!("cannot open device {path}: {e}")),
+        match cap {
+            Capability::DeviceAccess(path) => {
+                match rustix::fs::open(path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()) {
+                    Ok(fd) => fds.push(fd),
+                    Err(e) => return Err(format!("cannot open device {path}: {e}")),
+                }
             }
+            Capability::SeatAccess(name) => match request_device_fd(seat_socket_path, name) {
+                Ok(fd) => fds.push(fd),
+                Err(e) => {
+                    return Err(format!(
+                        "cannot get seat device '{name}' from {seat_socket_path}: {e}"
+                    ))
+                }
+            },
+            Capability::Other(_) => {}
         }
     }
     Ok(fds)
@@ -182,6 +203,11 @@ pub struct Supervisor {
     /// sort of the `after` lists). [`Supervisor::spawn_all`] walks
     /// this, not manifest order.
     pub spawn_order: Vec<usize>,
+    /// Seat daemon socket the supervisor asks for `SeatAccess`
+    /// fds (default `/run/seat.sock`). Set from a manifest's
+    /// top-level `seat_socket` field, or the `--seat-socket`
+    /// flag on the `rust-init` binary.
+    pub seat_socket_path: String,
     /// A service that dies sooner than this after starting is
     /// treated as crashing (default: 1 second, per the spec).
     pub crash_window: Duration,
@@ -235,6 +261,7 @@ impl Supervisor {
                 .collect(),
             pid_map: HashMap::new(),
             spawn_order,
+            seat_socket_path: DEFAULT_SEAT_SOCKET_PATH.to_string(),
             crash_window: DEFAULT_CRASH_WINDOW,
             crash_delay: DEFAULT_CRASH_DELAY,
             readiness_poll_interval: DEFAULT_READINESS_POLL,
@@ -242,11 +269,24 @@ impl Supervisor {
         }
     }
 
+    /// Point the supervisor at a different seat daemon socket
+    /// (the `--seat-socket` flag, or a test's temp socket).
+    /// Overrides whatever a manifest set.
+    pub fn set_seat_socket(&mut self, path: &str) {
+        self.seat_socket_path = path.to_string();
+    }
+
     /// Build a supervisor from a parsed manifest. The manifest
     /// load already validated the dependency graph, so the spawn
-    /// order resolves cleanly.
+    /// order resolves cleanly. A manifest-level `seat_socket`
+    /// field sets the seat socket the `SeatAccess` capabilities
+    /// are fulfilled from (default `/run/seat.sock`).
     pub fn from_manifest(manifest: &crate::manifest::Manifest) -> Self {
-        Self::new(manifest.service.iter().map(ServiceConfig::from).collect())
+        let mut supervisor = Self::new(manifest.service.iter().map(ServiceConfig::from).collect());
+        if let Some(socket) = &manifest.seat_socket {
+            supervisor.seat_socket_path = socket.clone();
+        }
+        supervisor
     }
 
     /// Spawn every service once, dependencies first. A service
@@ -431,9 +471,17 @@ impl Supervisor {
             )
         };
         println!("[init] Starting service: {name}");
-        // Open capability devices before forking (spec Part 1 item
-        // 3). Any failure aborts the spawn — the service stays down.
-        let cap_fds = match open_capability_fds(&capabilities) {
+        // Resolve capability fds before forking (spec Part 1 item
+        // 3): `DeviceAccess` entries are opened here, `SeatAccess`
+        // entries are requested from the seat daemon over its
+        // socket. Any failure aborts the spawn — the service stays
+        // down. The seat request is a synchronous client exchange
+        // in the spawn path (the daemon serves one client at a
+        // time, sequentially, so it answers promptly); a down
+        // daemon fails the spawn with the socket named, and the
+        // `after` + `ready_socket` ordering is what keeps that
+        // from happening in the normal case.
+        let cap_fds = match open_capability_fds(&capabilities, &self.seat_socket_path) {
             Ok(fds) => fds,
             Err(e) => {
                 eprintln!("[init] Failed to start {name}: {e}");
@@ -455,9 +503,9 @@ impl Supervisor {
         // (The spec prototype has this latent bug: it spawns with no
         // mask reset, so its services would be unkillable by SIGTERM.)
         //
-        // The same hook passes capability fds down: each opened
-        // device is `dup2`'d onto fd 3, 4, 5, ... in manifest
-        // order. The closure must own the fds (`pre_exec` requires
+        // The same hook passes capability fds down: each resolved
+        // fd is `dup2`'d onto fd 3, 4, 5, ... in manifest order.
+        // The closure must own the fds (`pre_exec` requires
         // `'static`): after fork it dups them in the child, and the
         // parent's copies close when the `Command` is dropped after
         // `spawn()` returns.
@@ -467,23 +515,39 @@ impl Supervisor {
         // FD_CLOEXEC set, so the fd would close on exec. The
         // CLOEXEC flag is therefore cleared explicitly on every
         // target, whether or not a `dup2` happened. Second, the
-        // dups run in ascending target order: the sources are the
-        // lowest free fds in ascending order too, so no `dup2` can
-        // ever clobber a source another one still needs.
+        // sources do NOT arrive in ascending order: a `DeviceAccess`
+        // open returns the lowest free fd, but a `SeatAccess` fd
+        // arrives over a socket — the socket takes the lowest slot
+        // while the exchange runs, so the received fd lands one
+        // higher, and the next open takes the freed lowest slot.
+        // Dup2'ing straight onto 3, 4, 5, ... could then clobber
+        // a source another target still needs (the
+        // mixed-capability test caught exactly that: the first
+        // dup2 overwrote the second source, and the child read EOF
+        // on fd 4). So every source is first copied to a safe fd
+        // (>= 100, above every target) and the dup2s run from
+        // those copies; the copies are CLOEXEC, so only the
+        // targets survive exec.
         unsafe {
             cmd.pre_exec(move || {
                 nix::sys::signal::SigSet::empty()
                     .thread_set_mask()
                     .map_err(std::io::Error::from)?;
-                for (i, fd) in cap_fds.iter().enumerate() {
+                let mut safe: Vec<RawFd> = Vec::with_capacity(cap_fds.len());
+                for fd in cap_fds.iter() {
+                    let copy =
+                        fcntl(fd, FcntlArg::F_DUPFD_CLOEXEC(100)).map_err(std::io::Error::from)?;
+                    safe.push(copy);
+                }
+                for (i, &src) in safe.iter().enumerate() {
                     let target = FIRST_CAPABILITY_FD + i as RawFd;
-                    let src = fd.as_raw_fd();
                     if src != target {
                         // `dup2_raw` hands back ownership of the
                         // target fd; the fd must survive exec, so
                         // forget the wrapper instead of closing it.
                         let dup =
-                            nix::unistd::dup2_raw(fd, target).map_err(std::io::Error::from)?;
+                            nix::unistd::dup2_raw(std::os::fd::BorrowedFd::borrow_raw(src), target)
+                                .map_err(std::io::Error::from)?;
                         std::mem::forget(dup);
                     }
                     // `fcntl` needs an `AsFd`; borrow the target fd

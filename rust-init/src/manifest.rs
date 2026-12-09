@@ -25,11 +25,28 @@
 //! ready as soon as it is running. `capabilities` are enforced by
 //! the supervisor (spec Part 1 item 3): every `DeviceAccess` entry
 //! is opened by PID 1 and passed down to the child at a fixed fd
-//! number (see `supervisor::spawn` and the README); `Other` entries
-//! are recorded only. A malformed capability entry, an `after`
+//! number, and every `SeatAccess` entry is fulfilled by asking the
+//! seat daemon for the named device's fd over its socket (see
+//! `supervisor::spawn` and the README); `Other` entries are
+//! recorded only. A malformed capability entry, an `after`
 //! naming an unknown service, a dependency cycle, a duplicate
-//! service name, or a relative `ready_socket` path fails the whole
-//! manifest load, with the bad entry named.
+//! service name, or a relative `ready_socket` or `seat_socket`
+//! path fails the whole manifest load, with the bad entry named.
+//!
+//! A manifest may also carry a top-level `seat_socket` field:
+//!
+//! ```toml
+//! seat_socket = "/run/seat.sock"
+//!
+//! [[service]]
+//! name = "compositor"
+//! exec = "/bin/my-compositor"
+//! capabilities = ["SeatAccess(gpu)", "SeatAccess(input0)"]
+//! ```
+//!
+//! It names the seat daemon socket the supervisor asks for
+//! `SeatAccess` fds (default `/run/seat.sock` when absent — the
+//! `--seat-socket` flag on the `rust-init` binary overrides it).
 
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -46,25 +63,35 @@ pub enum RestartPolicy {
 
 /// A capability a service declares it needs. `DeviceAccess` entries
 /// are enforced by the supervisor (Part 1 item 3): PID 1 opens the
-/// device and passes the fd down at spawn time. `Other` entries are
-/// recorded only — they take no fd.
+/// device and passes the fd down at spawn time. `SeatAccess` entries
+/// are enforced the same way, but the fd comes from the seat daemon:
+/// the supervisor asks it for the named device (`gpu`, `input0`,
+/// ...) over the seat socket and passes the received fd down.
+/// `Other` entries are recorded only — they take no fd.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Capability {
     /// Access to a device node, e.g. `/dev/dri/card0`.
     DeviceAccess(String),
+    /// Access to a seat-served device, e.g. `gpu`, `input0` — the
+    /// fd is requested from the seat daemon at spawn time.
+    SeatAccess(String),
     /// Anything else, kept verbatim.
     Other(String),
 }
 
 impl Capability {
     /// Parse the spec's `DeviceAccess(/dev/...)` form, or a bare
-    /// device path (which means the same thing). Anything else is
-    /// kept verbatim as `Other` — except a malformed
-    /// `DeviceAccess` form, which is an error: an empty string, a
-    /// `DeviceAccess(` without its closing `)`, an empty path, or a
-    /// relative path. A malformed entry fails the whole manifest
-    /// load (the supervisor never starts with a capability it
-    /// cannot honour), while an unknown-but-well-formed string stays
+    /// device path (which means the same thing), or the seat form
+    /// `SeatAccess(gpu)` / `SeatAccess(input0)` — the fd for the
+    /// named device is requested from the seat daemon at spawn
+    /// time. Anything else is kept verbatim as `Other` — except a
+    /// malformed `DeviceAccess` or `SeatAccess` form, which is an
+    /// error: an empty string, a `DeviceAccess(` / `SeatAccess(`
+    /// without its closing `)`, an empty path or name, a relative
+    /// device path, or a seat device name containing whitespace. A
+    /// malformed entry fails the whole manifest load (the
+    /// supervisor never starts with a capability it cannot
+    /// honour), while an unknown-but-well-formed string stays
     /// `Other` and is recorded only.
     pub fn parse(s: &str) -> Result<Capability, String> {
         let s = s.trim();
@@ -87,6 +114,25 @@ impl Capability {
                 ));
             }
             return Ok(Capability::DeviceAccess(inner.to_string()));
+        }
+        if let Some(rest) = s.strip_prefix("SeatAccess") {
+            let Some(inner) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else {
+                return Err(format!(
+                    "malformed capability {s:?}: expected SeatAccess(gpu) or SeatAccess(input0)"
+                ));
+            };
+            let inner = inner.trim();
+            if inner.is_empty() {
+                return Err(
+                    "malformed capability: SeatAccess() has an empty device name".to_string(),
+                );
+            }
+            if inner.chars().any(char::is_whitespace) {
+                return Err(format!(
+                    "malformed capability {s:?}: seat device name must not contain whitespace"
+                ));
+            }
+            return Ok(Capability::SeatAccess(inner.to_string()));
         }
         if s.starts_with('/') {
             return Ok(Capability::DeviceAccess(s.to_string()));
@@ -137,9 +183,14 @@ pub struct ServiceManifest {
     pub capabilities: Vec<Capability>,
 }
 
-/// A whole manifest file: a list of `[[service]]` tables.
+/// A whole manifest file: a list of `[[service]]` tables, plus an
+/// optional top-level `seat_socket` naming the seat daemon socket
+/// the supervisor asks for `SeatAccess` fds
+/// (`/run/seat.sock` when absent).
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Manifest {
+    #[serde(default)]
+    pub seat_socket: Option<String>,
     #[serde(default)]
     pub service: Vec<ServiceManifest>,
 }
@@ -151,8 +202,8 @@ pub enum ManifestError {
     Parse(toml::de::Error),
     /// The TOML parsed, but the dependency graph or a readiness
     /// declaration is bad (unknown dependency, cycle, duplicate
-    /// name, relative `ready_socket`). The message names the bad
-    /// entry.
+    /// name, relative `ready_socket` or `seat_socket`). The message
+    /// names the bad entry.
     Validation(String),
 }
 
@@ -204,7 +255,8 @@ impl Manifest {
     /// declarations, without parsing. [`dependency_order`] does the
     /// graph work; this adds the `ready_socket` rule (absolute
     /// paths only — PID 1's working directory is `/`, so a relative
-    /// path would be a silent footgun).
+    /// path would be a silent footgun) and the same rule for the
+    /// top-level `seat_socket`.
     fn validate(&self) -> Result<(), String> {
         let names: Vec<String> = self.service.iter().map(|s| s.name.clone()).collect();
         let deps: Vec<Vec<String>> = self.service.iter().map(|s| s.after.clone()).collect();
@@ -217,6 +269,11 @@ impl Manifest {
                         svc.name
                     ));
                 }
+            }
+        }
+        if let Some(sock) = &self.seat_socket {
+            if !sock.starts_with('/') {
+                return Err(format!("seat_socket {sock:?} must be an absolute path"));
             }
         }
         Ok(())
@@ -357,12 +414,55 @@ mod tests {
     }
 
     #[test]
+    fn capability_parse_accepts_seat_access() {
+        assert_eq!(
+            Capability::parse("SeatAccess(gpu)").unwrap(),
+            Capability::SeatAccess("gpu".to_string())
+        );
+        assert_eq!(
+            Capability::parse("SeatAccess(input0)").unwrap(),
+            Capability::SeatAccess("input0".to_string())
+        );
+        assert_eq!(
+            Capability::parse("  SeatAccess(input1)  ").unwrap(),
+            Capability::SeatAccess("input1".to_string())
+        );
+    }
+
+    #[test]
+    fn capability_parse_rejects_malformed_seat_access() {
+        // Empty name, unbalanced parens, and a name with
+        // whitespace are all malformed — and the error says what
+        // is wrong.
+        for bad in [
+            "SeatAccess()",
+            "SeatAccess(   )",
+            "SeatAccess(gpu",
+            "SeatAccess",
+            "SeatAccess(gpu card)",
+            "SeatAccess(gpu\tcard)",
+        ] {
+            let err = Capability::parse(bad).unwrap_err();
+            assert!(!err.is_empty(), "empty error for {bad:?}");
+        }
+    }
+
+    #[test]
     fn manifest_rejects_malformed_capability() {
         let err = Manifest::from_toml(
             "[[service]]\nname = \"x\"\nexec = \"/bin/true\"\ncapabilities = [\"DeviceAccess()\"]\n",
         )
         .unwrap_err();
         assert!(err.to_string().contains("DeviceAccess()"));
+    }
+
+    #[test]
+    fn manifest_rejects_malformed_seat_capability() {
+        let err = Manifest::from_toml(
+            "[[service]]\nname = \"x\"\nexec = \"/bin/true\"\ncapabilities = [\"SeatAccess()\"]\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("SeatAccess()"));
     }
 
     #[test]
@@ -522,5 +622,37 @@ mod tests {
         .unwrap();
         assert_eq!(m.service[0].ready_socket.as_deref(), Some("/run/seat.sock"));
         assert!(m.service[1].ready_socket.is_none());
+    }
+
+    #[test]
+    fn manifest_accepts_seat_socket_and_seat_capabilities() {
+        let m = Manifest::from_toml(
+            "seat_socket = \"/tmp/seat.sock\"\n\
+             [[service]]\nname = \"compositor\"\nexec = \"/bin/true\"\n\
+             capabilities = [\"SeatAccess(gpu)\", \"SeatAccess(input0)\"]\n",
+        )
+        .unwrap();
+        assert_eq!(m.seat_socket.as_deref(), Some("/tmp/seat.sock"));
+        assert_eq!(
+            m.service[0].capabilities,
+            vec![
+                Capability::SeatAccess("gpu".to_string()),
+                Capability::SeatAccess("input0".to_string()),
+            ]
+        );
+        // Absent, the seat socket is None — the supervisor falls
+        // back to the default.
+        let m = Manifest::from_toml("[[service]]\nname = \"x\"\nexec = \"/bin/true\"\n").unwrap();
+        assert!(m.seat_socket.is_none());
+    }
+
+    #[test]
+    fn manifest_rejects_relative_seat_socket() {
+        let err = Manifest::from_toml(
+            "seat_socket = \"run/seat.sock\"\n[[service]]\nname = \"x\"\nexec = \"/bin/true\"\n",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ManifestError::Validation(_)), "got: {err}");
+        assert!(err.to_string().contains("seat_socket"), "got: {err}");
     }
 }

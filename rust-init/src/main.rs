@@ -57,8 +57,10 @@ fn default_services() -> Vec<ServiceConfig> {
 /// Load services: `--manifest <path>` wins; otherwise
 /// `/etc/rust-init/services.toml` if it exists and parses; otherwise
 /// the built-in defaults. A bad manifest never kills PID 1 — it logs
-/// and falls back to the defaults.
-fn load_services(manifest_path: Option<&str>) -> Vec<ServiceConfig> {
+/// and falls back to the defaults. Returns the configs plus the
+/// manifest's top-level `seat_socket`, when it sets one (the
+/// `--seat-socket` flag overrides that).
+fn load_services(manifest_path: Option<&str>) -> (Vec<ServiceConfig>, Option<String>) {
     let path = manifest_path.unwrap_or(DEFAULT_MANIFEST_PATH);
     match Manifest::from_file(path) {
         Ok(manifest) => {
@@ -66,44 +68,52 @@ fn load_services(manifest_path: Option<&str>) -> Vec<ServiceConfig> {
                 "[init] Loaded {} service(s) from {path}",
                 manifest.service.len()
             );
-            manifest.service.iter().map(ServiceConfig::from).collect()
+            (
+                manifest.service.iter().map(ServiceConfig::from).collect(),
+                manifest.seat_socket.clone(),
+            )
         }
         Err(e) => {
             if manifest_path.is_some() {
                 eprintln!("[init] Cannot load manifest {path}: {e}; using built-in services.");
             }
-            default_services()
+            (default_services(), None)
         }
     }
 }
 
-/// Minimal argument parsing: `--manifest <path>`, `--socket <path>`
-/// and `--no-mount`. `--no-mount` skips the Stage 0 mounts (for
-/// smoke-testing the binary on a dev host, where mounting would
-/// stack mounts on the live /proc, /sys, /dev, /tmp).
+/// Minimal argument parsing: `--manifest <path>`, `--socket <path>`,
+/// `--seat-socket <path>` and `--no-mount`. `--no-mount` skips the
+/// Stage 0 mounts (for smoke-testing the binary on a dev host, where
+/// mounting would stack mounts on the live /proc, /sys, /dev, /tmp).
 /// `--socket` overrides the initctl socket path (default
-/// `/run/rust-init.sock`); the tests point it at a temp dir.
-fn parse_args() -> (Option<String>, bool, Option<String>) {
+/// `/run/rust-init.sock`); `--seat-socket` overrides the seat daemon
+/// socket the supervisor asks for `SeatAccess` fds (default
+/// `/run/seat.sock`, or the manifest's top-level `seat_socket`);
+/// the tests point both at a temp dir.
+fn parse_args() -> (Option<String>, bool, Option<String>, Option<String>) {
     let mut manifest_path = None;
     let mut no_mount = false;
     let mut socket_path = None;
+    let mut seat_socket_path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--manifest" => manifest_path = args.next(),
             "--socket" => socket_path = args.next(),
+            "--seat-socket" => seat_socket_path = args.next(),
             "--no-mount" => no_mount = true,
             other => eprintln!("[init] Ignoring unknown argument: {other}"),
         }
     }
-    (manifest_path, no_mount, socket_path)
+    (manifest_path, no_mount, socket_path, seat_socket_path)
 }
 
 fn main() {
     println!("[init] Booting Rust RISC-V PID 1...");
 
     // Step 1: Mount /proc, /sys, /dev, /tmp.
-    let (manifest_path, no_mount, socket_path) = parse_args();
+    let (manifest_path, no_mount, socket_path, seat_socket_flag) = parse_args();
     if !no_mount {
         mount_virtual_filesystems();
     }
@@ -138,8 +148,18 @@ fn main() {
         }
     };
 
-    // Step 3: Load and spawn core services.
-    let mut supervisor = Supervisor::new(load_services(manifest_path.as_deref()));
+    // Step 3: Load and spawn core services. The seat socket comes
+    // from the manifest's top-level `seat_socket` when it sets one;
+    // the `--seat-socket` flag overrides that (default
+    // `/run/seat.sock` either way).
+    let (services, manifest_seat_socket) = load_services(manifest_path.as_deref());
+    let mut supervisor = Supervisor::new(services);
+    if let Some(socket) = manifest_seat_socket {
+        supervisor.set_seat_socket(&socket);
+    }
+    if let Some(socket) = seat_socket_flag {
+        supervisor.set_seat_socket(&socket);
+    }
     supervisor.spawn_all();
 
     // Step 4: Enter the main supervision loop.

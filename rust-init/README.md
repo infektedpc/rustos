@@ -26,8 +26,12 @@ kernel, so it builds and tests on an ordinary Linux host.
 - **Capability enforcement** — a service's `DeviceAccess`
   capabilities are real: PID 1 opens each listed device and passes
   the fd down at a fixed number (fds 3, 4, 5, ... in manifest
-  order). A missing device fails that service's spawn with a clear
-  error, never PID 1.
+  order). A `SeatAccess` capability is fulfilled the same way,
+  but the fd comes from the seat daemon: the supervisor asks it
+  for the named device over the seat socket at spawn time and
+  passes the received fd down. A missing device, a down seat
+  daemon, or an unknown seat device fails that service's spawn
+  with a clear error, never PID 1.
 - **Dependency ordering & readiness** — services spawn in
   topological order of their `after` lists, and a service is only
   released once every service in its `after` list is *ready*:
@@ -54,8 +58,8 @@ kernel, so it builds and tests on an ordinary Linux host.
 - `src/lib.rs` — crate root.
 - `src/manifest.rs` — TOML service manifests (`[[service]]` tables:
   `name`, `exec`, `args`, `after`, `ready_socket`, `restart`,
-  `capabilities`) + the dependency-graph validation and
-  topological sort.
+  `capabilities`) + a top-level `seat_socket` field + the
+  dependency-graph validation and topological sort.
 - `src/mounts.rs` — Stage 0 mount table + `mount_virtual_filesystems`.
 - `src/protocol.rs` — versioned postcard control messages + the
   length-prefixed framing (protocol version 1).
@@ -90,6 +94,8 @@ kernel, so it builds and tests on an ordinary Linux host.
 ## Manifest
 
 ```toml
+seat_socket = "/run/seat.sock"
+
 [[service]]
 name = "seat-manager"
 exec = "rust-seat"
@@ -102,22 +108,22 @@ name = "compositor"
 exec = "/bin/my-compositor"
 after = ["seat-manager"]
 restart = "OnFailure"
-capabilities = ["DeviceAccess(/dev/dri/card0)"]
+capabilities = ["SeatAccess(gpu)", "SeatAccess(input0)"]
 ```
 
 `after` is **enforced** (spec Part 1 item 1 + Part 2 Stage 1 →
 Stage 2 → Stage 3) — see the ordering section below.
 `capabilities` are **enforced** (spec Part 1 item 3) — see below.
-A malformed capability entry (`DeviceAccess()` empty, unbalanced
-parens, a relative path, or an empty string) fails the whole
-manifest load with the bad entry named, so the supervisor never
-starts with a capability it cannot honour. The same goes for the
-dependency graph: an `after` naming an unknown service, a
-dependency cycle (named in full, e.g. `dependency cycle: a -> b
--> a`), a duplicate service name, or a relative `ready_socket`
-path each reject the whole load. A rejected manifest never kills
-PID 1 — the binary logs the reason and falls back to its
-built-in services.
+A malformed capability entry (`DeviceAccess()` empty, `SeatAccess()`
+empty or naming a device with whitespace, unbalanced parens, a
+relative path, or an empty string) fails the whole manifest load
+with the bad entry named, so the supervisor never starts with a
+capability it cannot honour. The same goes for the dependency graph:
+an `after` naming an unknown service, a dependency cycle (named in
+full, e.g. `dependency cycle: a -> b -> a`), a duplicate service
+name, or a relative `ready_socket` or `seat_socket` path each reject
+the whole load. A rejected manifest never kills PID 1 — the binary
+logs the reason and falls back to its built-in services.
 
 ## Dependency ordering & readiness
 
@@ -171,15 +177,37 @@ Three operator rules, all deliberate:
 
 ## Capabilities — what is enforced, and the boundary
 
-Every `DeviceAccess(path)` entry of a service is opened by PID 1
-(read-write) and passed down to the child at a fixed fd number:
-the entries, in manifest order, land on fds **3, 4, 5, ...** (fds
-0/1/2 stay stdio). `Other` entries are recorded only — they take
-no fd and consume no number. A device that cannot be opened (missing
-node, a directory, no permission) fails that service's spawn with
-the device path in the error (`initctl start` reports the same
-reason); the service stays down until an operator starts it, and
-PID 1 is never harmed.
+Every capability entry of a service that takes an fd is passed
+down to the child at a fixed fd number: the entries, in manifest
+order, land on fds **3, 4, 5, ...** (fds 0/1/2 stay stdio), whether
+they are `DeviceAccess` or `SeatAccess` — the two forms share one
+numbering, in one order. `Other` entries are recorded only — they
+take no fd and consume no number.
+
+- `DeviceAccess(path)` — PID 1 opens the device node itself
+  (read-write) and passes the fd down.
+- `SeatAccess(name)` — the supervisor asks the seat daemon for
+  the named device (`gpu`, `input0`, ...) over the seat socket
+  at spawn time and passes the received fd down. This is the
+  compositor's form: it gets its hardware through the seat, not
+  by PID 1 opening the node directly. The seat socket is
+  `/run/seat.sock` by default; a manifest's top-level
+  `seat_socket` field points it elsewhere, and the `rust-init`
+  `--seat-socket` flag overrides that. The request is a
+  synchronous client exchange in the spawn path — the daemon
+  serves one client at a time, so it answers promptly — and the
+  `after` + `ready_socket` ordering is what keeps the daemon up
+  before the compositor spawns.
+
+A device that cannot be opened (missing node, a directory, no
+permission) fails that service's spawn with the device path in
+the error; a seat failure fails it the same way, with the device
+and the seat socket named (`cannot get seat device 'gpu' from
+/run/seat.sock: ...`) — a down daemon, a missing socket, an
+unknown device name, or a device the daemon could not open. In
+every case the service stays down until an operator starts it
+(`initctl start` reports the same reason), and PID 1 is never
+harmed.
 
 What this is **not**: handle-passing is enforced, true sandboxing
 is not. A service that receives fd 3 for `/dev/dri/card0` still
@@ -314,10 +342,15 @@ Three honest limits: clients are served one at a time,
 sequentially (the spec's shape — a slow client stalls the next
 one); there is no render-node flag yet (a second GPU like
 `renderD128` is a future `--gpu` repeat; today a render node is
-passed as a plain `DeviceAccess` capability instead); and the
-compositor still takes the GPU as a plain `DeviceAccess`
-capability today — making it ask the seat socket instead is a
-later wiring piece, not this one.
+passed as a plain `DeviceAccess` capability instead); and a
+session switch revokes the input fds a compositor holds — a
+seat-served input fd dies on switch (EVIOCREVOKE kills the open
+file description the fd refers to), so a compositor must
+re-request its inputs after a switch; the GPU fd survives a
+switch but loses DRM master until its session is active again.
+Re-requesting on switch is the compositor's job, not the
+supervisor's — the supervisor only fulfils capabilities at
+spawn time.
 
 ## Build
 
@@ -430,6 +463,16 @@ It never reboots unless it really is PID 1 — see the deviations.
   number; a missing device and a directory device each fail the
   spawn with the device named, while the supervisor stays alive
   and a healthy service beside it keeps running.
+- Seat-backed capabilities, end to end: the real `rust-seat`
+  binary with `/dev/null` as its GPU and a temp file as its input
+  node — a service with a `SeatAccess(input0)` capability really
+  receives the input file's content on fd 3; `SeatAccess` and
+  `DeviceAccess` in one manifest land on fds 3, 4, 5 in manifest
+  order (the GPU fd reads EOF); a down seat daemon, an unknown
+  device name, and a device the daemon could not open each fail
+  the spawn with the device and the socket named, while the
+  supervisor stays alive. Malformed `SeatAccess` entries and a
+  relative `seat_socket` are rejected at manifest load.
 - Seat daemon, end to end: the real `rust-seat` binary with
   `/dev/null` as its GPU and a temp file as its input node —
   a client receives a working GPU fd (reads EOF) and a working
@@ -487,7 +530,8 @@ tested instead; the real mounts run only as PID 1.
 ## Deviations from the spec prototype
 
 Six in the PID 1 prototype, plus six in the seat layer, plus
-one protocol bump, all deliberate and documented in the code:
+one protocol bump, plus one for seat-backed capabilities, all
+deliberate and documented in the code:
 
 1. **`rustix::signal::signalfd` does not exist.** rustix does not
    implement signalfd at all (`not_implemented!` in both rustix
@@ -565,16 +609,21 @@ one protocol bump, all deliberate and documented in the code:
     the postcard wire layout, so the version bumped (and the old
     client gets a clean version error) instead of silently
     mis-decoding.
+14. **Seat-backed capabilities are fulfilled by a synchronous
+    seat request in the spawn path.** The spec's seat client is a
+    standalone call; here the supervisor itself is the client —
+    it asks the daemon for the fd while spawning the service.
+    The daemon serves one client at a time, so the request
+    answers promptly, and the `after` + `ready_socket` ordering
+    keeps the daemon up before its dependents spawn. A down
+    daemon fails that service's spawn with the socket named,
+    never PID 1.
 
 ## What is NOT here yet (spec's "next" list)
 
 - True sandboxing: the capability model passes handles down but
   does not stop a service from opening other devices itself
   (mount namespaces, seccomp, dropping privileges).
-- Compositor asking the seat socket: the compositor still takes
-  the GPU as a plain `DeviceAccess` capability today; making it
-  request fds from the seat daemon instead is a later wiring
-  piece.
 - Driving VT switches: the daemon detects VT switches and moves
   the seat session to match, but a seat `switch` does not move
   the kernel VT (no VT_ACTIVATE), and there is no VT_PROCESS
@@ -582,3 +631,7 @@ one protocol bump, all deliberate and documented in the code:
 - A render-node flag for split SoCs (`renderD128` alongside
   `card0`).
 - FDT parsing for hardware discovery.
+- A real compositor: the supervisor can now hand a service its
+  seat-served fds, but no compositor binary exists in this repo
+  yet — the smithay/wgpu compositor itself is a later piece, and
+  it will be the first real consumer of `SeatAccess`.

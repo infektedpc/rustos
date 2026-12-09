@@ -38,11 +38,17 @@ fn example_manifest_loads() {
     );
     assert_eq!(manifest.service[1].name, "compositor");
     assert_eq!(manifest.service[1].after, vec!["seat-manager".to_string()]);
-    // The compositor receives its GPU fd directly from PID 1.
+    // The compositor asks the seat daemon for its fds — the
+    // supervisor requests them over the seat socket at spawn time.
+    assert_eq!(manifest.seat_socket.as_deref(), Some("/run/seat.sock"));
+    // ...and `from_manifest` points the supervisor at that socket.
+    let sup = Supervisor::from_manifest(&manifest);
+    assert_eq!(sup.seat_socket_path, "/run/seat.sock");
     assert_eq!(
         manifest.service[1].capabilities,
-        vec![rust_init::manifest::Capability::DeviceAccess(
-            "/dev/dri/card0".to_string()
-        )]
+        vec![
+            rust_init::manifest::Capability::SeatAccess("gpu".to_string()),
+            rust_init::manifest::Capability::SeatAccess("input0".to_string()),
+        ]
     );
 }

@@ -675,3 +675,290 @@ fn stop_dependency_keeps_dependent_running_and_respawn_waits() {
     let _ = std::fs::remove_file(&sock);
     sup.shutdown();
 }
+
+// -- Seat-backed capabilities (spec Part 1 item 3 + Part 3b) -------
+//
+// A `SeatAccess(name)` capability is fulfilled by asking the seat
+// daemon for the named device over its socket at spawn time, and
+// the received fd lands on the same fd numbers (3, 4, 5, ... in
+// manifest order) as a `DeviceAccess` entry. The seat daemon here
+// is the real `rust-seat` binary with stand-in devices (`/dev/null`
+// as the GPU, a temp file as an input node — this VM has no GPU),
+// spawned directly by the test (not supervised) on its own socket
+// path; the supervisor is pointed at that socket with
+// `set_seat_socket`.
+
+/// Wait for a socket file to appear (the daemon binds + listens
+/// before its accept loop, so the socket is usable once it exists).
+fn wait_for_socket(path: &std::path::Path, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while !path.exists() {
+        if std::time::Instant::now() > deadline {
+            panic!("seat socket {path:?} did not appear within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Spawn the real `rust-seat` binary with stand-in devices.
+/// `--console /nonexistent/...` forces VT detection off: the socket
+/// commands are the only switch path, on every host. Returned as a
+/// [`SeatGuard`] so the daemon is SIGTERMed even when the test
+/// panics — an orphaned daemon holds the test binary's output
+/// pipes open, and `cargo test` then waits forever for EOF that
+/// never comes.
+fn spawn_seat(socket: &std::path::Path, gpu: &str, inputs: &[std::path::PathBuf]) -> SeatGuard {
+    let bin = env!("CARGO_BIN_EXE_rust-seat");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--socket")
+        .arg(socket)
+        .arg("--gpu")
+        .arg(gpu)
+        .arg("--console")
+        .arg("/nonexistent/rust-init-test-console");
+    for input in inputs {
+        cmd.arg("--input").arg(input);
+    }
+    let child = cmd
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .expect("rust-seat binary runs");
+    SeatGuard(Some(child))
+}
+
+/// A `rust-seat` daemon that is SIGTERMed on drop (see
+/// [`spawn_seat`]). `stop` does it explicitly; dropping without
+/// stopping does the same thing, so a panicking test cannot leave
+/// an orphan behind.
+struct SeatGuard(Option<std::process::Child>);
+
+impl SeatGuard {
+    fn stop(&mut self) {
+        if let Some(child) = self.0.take() {
+            stop_seat(child);
+        }
+    }
+}
+
+impl Drop for SeatGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// SIGTERM the daemon and wait for it to exit. Tolerant of the
+/// daemon already having been reaped — the supervisor's `pump()`
+/// reaps *any* child of the test process, so by the time this runs
+/// the pid may already be gone.
+fn stop_seat(mut child: std::process::Child) {
+    let _ = kill_process(
+        Pid::from_raw(child.id() as i32).expect("daemon pid is non-zero"),
+        Signal::Term,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // Already reaped (by the supervisor's pump): gone is gone.
+            Err(_) => return,
+        }
+    }
+}
+
+#[test]
+fn seat_access_fd_is_passed_to_child() {
+    let _guard = lock();
+    let sock = unique_path("seat.sock");
+    let input = unique_path("input");
+    std::fs::write(&input, "seat-input-bytes\n").unwrap();
+    let mut daemon = spawn_seat(&sock, "/dev/null", std::slice::from_ref(&input));
+    wait_for_socket(&sock, Duration::from_secs(5));
+    let out = unique_path("out");
+    let probe = env!("CARGO_BIN_EXE_fd-probe");
+    let mut sup = Supervisor::new(vec![config_with_caps(
+        "probe",
+        probe,
+        &["3", out.to_str().unwrap()],
+        RestartPolicy::Never,
+        vec![Capability::SeatAccess("input0".to_string())],
+    )]);
+    sup.set_seat_socket(sock.to_str().unwrap());
+    fast(&mut sup);
+    sup.spawn_all();
+    assert!(sup.is_running(0), "probe service should have started");
+    wait_until_dead(&mut sup, 0, Duration::from_secs(5));
+    assert_eq!(sup.services[0].restarts, 1);
+    // The child read fd 3 and wrote exactly what the seat-served
+    // input node held — the fd came from the daemon, not from PID 1
+    // opening the file itself.
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "seat-input-bytes\n");
+    let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_file(&out);
+    daemon.stop();
+    sup.shutdown();
+}
+
+#[test]
+fn seat_and_device_capabilities_land_in_manifest_order() {
+    let _guard = lock();
+    let sock = unique_path("seat.sock");
+    let input = unique_path("input");
+    std::fs::write(&input, "seat-input\n").unwrap();
+    let first = unique_path("first");
+    std::fs::write(&first, "first-file\n").unwrap();
+    let mut daemon = spawn_seat(&sock, "/dev/null", std::slice::from_ref(&input));
+    wait_for_socket(&sock, Duration::from_secs(5));
+    let out_seat = unique_path("out-seat");
+    let out_dev = unique_path("out-dev");
+    let out_gpu = unique_path("out-gpu");
+    let probe = env!("CARGO_BIN_EXE_fd-probe");
+    let mut sup = Supervisor::new(vec![config_with_caps(
+        "probe",
+        probe,
+        &[
+            "3",
+            out_seat.to_str().unwrap(),
+            "4",
+            out_dev.to_str().unwrap(),
+            "5",
+            out_gpu.to_str().unwrap(),
+        ],
+        RestartPolicy::Never,
+        vec![
+            Capability::SeatAccess("input0".to_string()),
+            Capability::DeviceAccess(first.to_str().unwrap().to_string()),
+            Capability::SeatAccess("gpu".to_string()),
+        ],
+    )]);
+    sup.set_seat_socket(sock.to_str().unwrap());
+    fast(&mut sup);
+    sup.spawn_all();
+    wait_until_dead(&mut sup, 0, Duration::from_secs(5));
+    // Manifest order, not kind order: SeatAccess(input0) -> fd 3,
+    // DeviceAccess -> fd 4, SeatAccess(gpu) -> fd 5. The GPU is
+    // /dev/null, so fd 5 reads EOF (an empty file).
+    assert_eq!(std::fs::read_to_string(&out_seat).unwrap(), "seat-input\n");
+    assert_eq!(std::fs::read_to_string(&out_dev).unwrap(), "first-file\n");
+    assert_eq!(std::fs::read_to_string(&out_gpu).unwrap(), "");
+    for p in [&input, &first, &out_seat, &out_dev, &out_gpu] {
+        let _ = std::fs::remove_file(p);
+    }
+    daemon.stop();
+    sup.shutdown();
+}
+
+#[test]
+fn seat_daemon_down_fails_spawn_cleanly() {
+    let _guard = lock();
+    // No daemon at all: the socket path does not exist.
+    let sock = unique_path("seat.sock");
+    let mut sup = Supervisor::new(vec![
+        config_with_caps(
+            "broken",
+            "/bin/true",
+            &[],
+            RestartPolicy::Never,
+            vec![Capability::SeatAccess("gpu".to_string())],
+        ),
+        config("sleeper", "/bin/sleep", &["60"], RestartPolicy::Always),
+    ]);
+    sup.set_seat_socket(sock.to_str().unwrap());
+    fast(&mut sup);
+    sup.spawn_all();
+    // The broken service never started; the supervisor is alive and
+    // the healthy service runs beside it.
+    assert!(!sup.is_running(0), "seat-down spawn must fail");
+    assert!(sup.is_running(1), "supervisor must stay alive");
+    // A manual start fails too, naming the socket and the device.
+    let err = sup.start_service("broken").unwrap_err();
+    assert!(
+        err.contains(sock.to_str().unwrap()),
+        "spawn error must name the seat socket: {err}"
+    );
+    assert!(
+        err.contains("gpu"),
+        "spawn error must name the device: {err}"
+    );
+    assert!(!sup.is_running(0));
+    sup.shutdown();
+}
+
+#[test]
+fn unknown_seat_device_fails_spawn_cleanly() {
+    let _guard = lock();
+    let sock = unique_path("seat.sock");
+    let input = unique_path("input");
+    std::fs::write(&input, "x\n").unwrap();
+    let mut daemon = spawn_seat(&sock, "/dev/null", std::slice::from_ref(&input));
+    wait_for_socket(&sock, Duration::from_secs(5));
+    let mut sup = Supervisor::new(vec![config_with_caps(
+        "broken",
+        "/bin/true",
+        &[],
+        RestartPolicy::Never,
+        vec![Capability::SeatAccess("input9".to_string())],
+    )]);
+    sup.set_seat_socket(sock.to_str().unwrap());
+    fast(&mut sup);
+    sup.spawn_all();
+    assert!(
+        !sup.is_running(0),
+        "unknown seat device must fail the spawn"
+    );
+    let err = sup.start_service("broken").unwrap_err();
+    assert!(
+        err.contains("input9"),
+        "spawn error must name the unknown device: {err}"
+    );
+    let _ = std::fs::remove_file(&input);
+    daemon.stop();
+    sup.shutdown();
+}
+
+#[test]
+fn unavailable_seat_device_fails_spawn_cleanly() {
+    let _guard = lock();
+    // The daemon runs, but its GPU node could not be opened, so
+    // the GPU is registered unavailable — the daemon still starts
+    // and still serves its input node.
+    let sock = unique_path("seat.sock");
+    let input = unique_path("input");
+    std::fs::write(&input, "x\n").unwrap();
+    let mut daemon = spawn_seat(
+        &sock,
+        "/nonexistent/rust-init-test-gpu",
+        std::slice::from_ref(&input),
+    );
+    wait_for_socket(&sock, Duration::from_secs(5));
+    let mut sup = Supervisor::new(vec![config_with_caps(
+        "broken",
+        "/bin/true",
+        &[],
+        RestartPolicy::Never,
+        vec![Capability::SeatAccess("gpu".to_string())],
+    )]);
+    sup.set_seat_socket(sock.to_str().unwrap());
+    fast(&mut sup);
+    sup.spawn_all();
+    assert!(
+        !sup.is_running(0),
+        "unavailable seat device must fail the spawn"
+    );
+    let err = sup.start_service("broken").unwrap_err();
+    assert!(
+        err.contains("gpu") && err.contains("unavailable"),
+        "spawn error must name the unavailable device: {err}"
+    );
+    let _ = std::fs::remove_file(&input);
+    daemon.stop();
+    sup.shutdown();
+}
