@@ -1,0 +1,40 @@
+[package]
+name = "rust-files"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS file manager: a Wayland xdg_toplevel window listing a directory, with keyboard and pointer navigation."
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "rust-files"
+path = "src/main.rs"
+
+[lib]
+name = "rust_files"
+path = "src/lib.rs"
+
+[dependencies]
+# The Wayland client (pure Rust — the same crates the
+# compositor's server side uses, client half).
+wayland-client = "0.31"
+wayland-backend = "0.3"
+wayland-protocols = { version = "0.32", features = ["client"] }
+# memfd for the shm pool.
+rustix = { version = "0.38", features = ["fs"] }
+# The built-in 5x7 bitmap font — the same one the launcher
+# uses, one source of truth instead of a second copy.
+rust-shell = { path = "../rust-shell" }
+# The event loop waits on the Wayland socket.
+polling = "3.7"
+
+[profile.release]
+opt-level = "z"     # Optimize for binary size
+lto = true          # Link-time optimization
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+# The integration test drives the real compositor in-process
+# (mock backend), the same pattern as `rust-shell/tests/shell.rs`.
+rust-compositor = { path = "../rust-compositor" }
+rustix = { version = "0.38", features = ["fs", "pipe"] }

@@ -1,0 +1,379 @@
+//! Files integration test: the real `rust-files` client
+//! against the real compositor (mock backend), in-process on
+//! this host.
+//!
+//! Two threads: the test thread drives the compositor's
+//! `step()` and feeds evdev input into its pipe; the files
+//! thread runs `rust_files::run` on a temp directory. The test
+//! asserts what a user would see: the listing window appears
+//! in the compositor's frame, Down moves the selection (the
+//! blue row moves), Enter navigates into a subdirectory,
+//! Backspace returns, a double-click opens, Esc quits.
+//!
+//! Same serial-mutex pattern as `rust-shell`'s tests, so the
+//! tests in this file run one at a time.
+
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use rust_compositor::{Compositor, MockBackend};
+use rust_files::{run, FilesEvent, FilesOptions};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn lock() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn key_bytes(code: u16, value: i32) -> [u8; 24] {
+    let mut b = [0u8; 24];
+    b[16..18].copy_from_slice(&1u16.to_ne_bytes()); // EV_KEY
+    b[18..20].copy_from_slice(&code.to_ne_bytes());
+    b[20..24].copy_from_slice(&value.to_ne_bytes());
+    b
+}
+
+/// Any evdev event: `ty` 1 = EV_KEY, 2 = EV_REL.
+fn event_bytes(ty: u16, code: u16, value: i32) -> [u8; 24] {
+    let mut b = [0u8; 24];
+    b[16..18].copy_from_slice(&ty.to_ne_bytes());
+    b[18..20].copy_from_slice(&code.to_ne_bytes());
+    b[20..24].copy_from_slice(&value.to_ne_bytes());
+    b
+}
+
+fn press(writer: &OwnedFd, code: u16) {
+    rustix::io::write(writer, &key_bytes(code, 1)).unwrap();
+    rustix::io::write(writer, &key_bytes(code, 0)).unwrap();
+}
+
+/// A temp tree: `root/adir/inside.txt`, `root/bfile.txt`,
+/// `root/zfile.txt`. Listing order (dirs first): adir,
+/// bfile.txt, zfile.txt.
+fn make_tree(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("rust-files-it-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("adir")).unwrap();
+    std::fs::write(root.join("adir/inside.txt"), b"hello").unwrap();
+    std::fs::write(root.join("bfile.txt"), b"hi").unwrap();
+    std::fs::write(root.join("zfile.txt"), b"hey").unwrap();
+    std::fs::canonicalize(&root).unwrap()
+}
+
+fn make_compositor(socket_path: &str) -> (Compositor<MockBackend>, OwnedFd) {
+    let (reader, writer) = rustix::pipe::pipe().unwrap();
+    let mut comp = Compositor::new(
+        MockBackend::new(1024, 768),
+        None,
+        Some(reader),
+        None,
+        Some(socket_path.to_string()),
+    )
+    .unwrap();
+    comp.set_frame_interval(Duration::from_millis(0));
+    (comp, writer)
+}
+
+fn px_at(px: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let i = ((y as usize) * (width as usize) + (x as usize)) * 4;
+    [px[i], px[i + 1], px[i + 2], px[i + 3]]
+}
+
+fn last_frame_pixels(comp: &Compositor<MockBackend>) -> Option<Vec<u8>> {
+    comp.backend()
+        .presented
+        .last()
+        .map(|f| f.rasterize(1024, 768))
+}
+
+/// Step the compositor until `cond` holds or the timeout hits.
+fn step_until(
+    comp: &mut Compositor<MockBackend>,
+    timeout: Duration,
+    cond: impl Fn(&Compositor<MockBackend>) -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        comp.step();
+        if cond(comp) {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return cond(comp);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Wait for a files event matching `pred`, stepping the
+/// compositor meanwhile.
+fn wait_event(
+    comp: &mut Compositor<MockBackend>,
+    rx: &Receiver<FilesEvent>,
+    timeout: Duration,
+    pred: impl Fn(&FilesEvent) -> bool,
+) -> Option<FilesEvent> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        comp.step();
+        match rx.recv_timeout(Duration::from_millis(5)) {
+            Ok(ev) => {
+                if pred(&ev) {
+                    return Some(ev);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+        if Instant::now() > deadline {
+            return None;
+        }
+    }
+}
+
+/// The window is 640x400, centered on 1024x768 at (192, 184).
+/// Row 0 is at window y 64..88 (fill), row 1 at 92..116.
+const BLUE: [u8; 4] = [0x3E, 0x88, 0xFF, 0xFF];
+const DARK: [u8; 4] = [0x2E, 0x2E, 0x2E, 0xFF];
+const ROW0_Y: u32 = 184 + 64 + 12;
+const ROW1_Y: u32 = 184 + 92 + 12;
+
+fn spawn_files(
+    wl_socket: &str,
+    start_dir: PathBuf,
+) -> (Receiver<FilesEvent>, Receiver<Result<(), String>>) {
+    let (ev_tx, ev_rx) = channel::<FilesEvent>();
+    let (done_tx, done_rx) = channel::<Result<(), String>>();
+    let opts = FilesOptions {
+        wayland_socket: wl_socket.to_string(),
+        start_dir,
+        width: 640,
+        height: 400,
+    };
+    std::thread::spawn(move || {
+        let r = run(opts, Some(ev_tx));
+        let _ = done_tx.send(r);
+    });
+    (ev_rx, done_rx)
+}
+
+#[test]
+fn files_window_navigates_by_keyboard() {
+    let _guard = lock();
+    let tag = "keys";
+    let root = make_tree(tag);
+    let wl_socket = format!("/tmp/rust-files-it-wl-{tag}-{}.sock", std::process::id());
+    let (mut comp, input_writer) = make_compositor(&wl_socket);
+    let (ev_rx, done_rx) = spawn_files(&wl_socket, root.clone());
+
+    // The window appears: row 0 (adir, selected) is blue at
+    // the window's center column.
+    let shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 512, ROW0_Y) == BLUE)
+            .unwrap_or(false)
+    });
+    assert!(shown, "file manager window never appeared in the frame");
+    // The desktop chrome shows through outside the window.
+    let px = last_frame_pixels(&comp).unwrap();
+    assert_eq!(px_at(&px, 1024, 100, 700), DARK);
+
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::Entered)
+    })
+    .expect("files never got keyboard enter");
+
+    // KEY_DOWN (evdev 108): selection moves to row 1
+    // (bfile.txt), and the blue row moves with it.
+    press(&input_writer, 108);
+    let moved = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::SelectionChanged(1))
+    });
+    assert_eq!(
+        moved,
+        Some(FilesEvent::SelectionChanged(1)),
+        "Down did not move the selection"
+    );
+    let repainted = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| {
+                px_at(&px, 1024, 512, ROW0_Y) == DARK && px_at(&px, 1024, 512, ROW1_Y) == BLUE
+            })
+            .unwrap_or(false)
+    });
+    assert!(repainted, "the blue row did not move after Down");
+
+    // Enter on the file: info in the status line, no navigation.
+    press(&input_writer, 28); // KEY_ENTER
+    let info = wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::StatusChanged(s) if s.contains("bfile.txt")),
+    );
+    assert!(info.is_some(), "Enter on a file did not show its info");
+
+    // KEY_UP (evdev 103) back to adir, Enter navigates in.
+    press(&input_writer, 103);
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::SelectionChanged(0))
+    })
+    .expect("Up did not move the selection back");
+    press(&input_writer, 28);
+    let adir = root.join("adir").display().to_string();
+    let navigated = wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::Navigated(p) if *p == adir),
+    );
+    assert!(navigated.is_some(), "Enter did not navigate into adir");
+    // Inside: inside.txt is the only entry, selected (row 0 blue).
+    let inside_shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| {
+                px_at(&px, 1024, 512, ROW0_Y) == BLUE && px_at(&px, 1024, 512, ROW1_Y) == DARK
+            })
+            .unwrap_or(false)
+    });
+    assert!(inside_shown, "subdir listing never appeared");
+
+    // KEY_BACKSPACE (evdev 14): back to the parent.
+    press(&input_writer, 14);
+    let root_s = root.display().to_string();
+    let back = wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::Navigated(p) if *p == root_s),
+    );
+    assert!(back.is_some(), "Backspace did not return to the parent");
+
+    // KEY_ESC (evdev 1): quits cleanly.
+    press(&input_writer, 1);
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::Quit)
+    })
+    .expect("files never quit on Esc");
+    let done = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("files thread never returned");
+    assert!(done.is_ok(), "files run failed: {done:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&wl_socket);
+}
+
+#[test]
+fn files_pointer_hover_and_double_click() {
+    let _guard = lock();
+    let tag = "pointer";
+    let root = make_tree(tag);
+    let wl_socket = format!("/tmp/rust-files-it-wl-{tag}-{}.sock", std::process::id());
+    let (mut comp, input_writer) = make_compositor(&wl_socket);
+    let (ev_rx, done_rx) = spawn_files(&wl_socket, root.clone());
+
+    let shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 512, ROW0_Y) == BLUE)
+            .unwrap_or(false)
+    });
+    assert!(shown, "file manager window never appeared in the frame");
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::Entered)
+    })
+    .expect("files never got keyboard enter");
+
+    // The pointer starts at the output center (512, 384) —
+    // surface-local (320, 200), over row 4's slot, past the
+    // 3 entries, so no selection change. Move up 96 px to
+    // row 1's center (global y 288, local y 104): hover
+    // selects row 1 and the blue row moves.
+    rustix::io::write(&input_writer, &event_bytes(2, 1, -96)).unwrap(); // REL_Y
+    let moved = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::SelectionChanged(1))
+    });
+    assert_eq!(
+        moved,
+        Some(FilesEvent::SelectionChanged(1)),
+        "hover did not move the selection"
+    );
+
+    // Move up 28 px to row 0 (adir), then double-click:
+    // two left presses in quick succession navigate in.
+    rustix::io::write(&input_writer, &event_bytes(2, 1, -28)).unwrap(); // REL_Y
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::SelectionChanged(0))
+    })
+    .expect("hover did not move the selection to row 0");
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 1)).unwrap(); // BTN_LEFT
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 0)).unwrap();
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 1)).unwrap();
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 0)).unwrap();
+    let adir = root.join("adir").display().to_string();
+    let navigated = wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::Navigated(p) if *p == adir),
+    );
+    assert!(
+        navigated.is_some(),
+        "double-click did not navigate into adir"
+    );
+
+    // Move the pointer 200 px up, above the window: hover clears.
+    rustix::io::write(&input_writer, &event_bytes(2, 1, -200)).unwrap(); // REL_Y
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::PointerLeft)
+    })
+    .expect("files never reported the pointer leaving");
+
+    press(&input_writer, 1); // KEY_ESC
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::Quit)
+    })
+    .expect("files never quit on Esc");
+    let done = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("files thread never returned");
+    assert!(done.is_ok(), "files run failed: {done:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&wl_socket);
+}
+
+#[test]
+fn files_missing_start_dir_falls_back_and_quits() {
+    let _guard = lock();
+    let tag = "fallback";
+    let wl_socket = format!("/tmp/rust-files-it-wl-{tag}-{}.sock", std::process::id());
+    let (mut comp, input_writer) = make_compositor(&wl_socket);
+    let (ev_rx, done_rx) = spawn_files(&wl_socket, PathBuf::from("/definitely/not/a/real/path"));
+
+    // The window still opens (showing `/` with a status note),
+    // and Esc quits cleanly.
+    let shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 512, 384) == DARK || px_at(&px, 1024, 512, ROW0_Y) == BLUE)
+            .unwrap_or(false)
+    });
+    assert!(shown, "fallback window never appeared");
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::Entered)
+    })
+    .expect("files never got keyboard enter");
+    press(&input_writer, 1); // KEY_ESC
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::Quit)
+    })
+    .expect("files never quit on Esc");
+    let done = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("files thread never returned");
+    assert!(done.is_ok(), "files run failed: {done:?}");
+    let _ = std::fs::remove_file(&wl_socket);
+}

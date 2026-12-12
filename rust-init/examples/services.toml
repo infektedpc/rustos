@@ -82,3 +82,19 @@ restart = "OnFailure"
 # when its shell exits. (In the QEMU guest it needs a shell in
 # the initramfs first — the current one has no `/bin/sh` yet.)
 
+
+[[service]]
+name = "files"
+exec = "rust-files"
+after = ["compositor"]
+restart = "OnFailure"
+# `rust-files` is the desktop file manager (crate
+# `~/workspace/rust-os/rust-files/`): a Wayland client on the
+# compositor's socket that lists a directory (the start dir
+# defaults to `$HOME`, else `/`) with keyboard + pointer
+# navigation. It needs no capabilities — it talks to the
+# compositor over Wayland only. Like the shell and terminal,
+# it retries its Wayland connect until the compositor's
+# socket appears. The launcher lists it, so Enter on its row
+# starts it; Esc quits it. Enter on a file shows its info in
+# the status line — there is no editor app yet.
