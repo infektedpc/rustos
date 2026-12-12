@@ -8,7 +8,11 @@
 //! asserts what a user would see: the listing window appears
 //! in the compositor's frame, Down moves the selection (the
 //! blue row moves), Enter navigates into a subdirectory,
-//! Backspace returns, a double-click opens, Esc quits.
+//! Backspace returns, a double-click opens, nav buttons and
+//! Alt+arrows walk history, multi-select delete confirms
+//! before removing, Ctrl+C/V copies a file into another
+//! directory, F2 renames by typing, Ctrl+Shift+N creates a
+//! folder, Esc cancels a rename without quitting, Esc quits.
 //!
 //! Same serial-mutex pattern as `rust-shell`'s tests, so the
 //! tests in this file run one at a time.
@@ -48,6 +52,83 @@ fn event_bytes(ty: u16, code: u16, value: i32) -> [u8; 24] {
 fn press(writer: &OwnedFd, code: u16) {
     rustix::io::write(writer, &key_bytes(code, 1)).unwrap();
     rustix::io::write(writer, &key_bytes(code, 0)).unwrap();
+}
+
+/// Hold Ctrl (and optionally Shift) while pressing `code`
+/// (evdev KEY_LEFTCTRL 29, KEY_LEFTSHIFT 42).
+fn chord(writer: &OwnedFd, shift: bool, code: u16) {
+    rustix::io::write(writer, &key_bytes(29, 1)).unwrap();
+    if shift {
+        rustix::io::write(writer, &key_bytes(42, 1)).unwrap();
+    }
+    press(writer, code);
+    if shift {
+        rustix::io::write(writer, &key_bytes(42, 0)).unwrap();
+    }
+    rustix::io::write(writer, &key_bytes(29, 0)).unwrap();
+}
+
+/// The evdev code (and whether Shift is needed) that types
+/// `c` on a US layout — the inverse of the client's
+/// `key_char`, for the characters these tests type.
+fn evdev_char(c: char) -> Option<(u16, bool)> {
+    let code = match c.to_ascii_lowercase() {
+        'q' => 16,
+        'w' => 17,
+        'e' => 18,
+        'r' => 19,
+        't' => 20,
+        'y' => 21,
+        'u' => 22,
+        'i' => 23,
+        'o' => 24,
+        'p' => 25,
+        'a' => 30,
+        's' => 31,
+        'd' => 32,
+        'f' => 33,
+        'g' => 34,
+        'h' => 35,
+        'j' => 36,
+        'k' => 37,
+        'l' => 38,
+        'z' => 44,
+        'x' => 45,
+        'c' => 46,
+        'v' => 47,
+        'b' => 48,
+        'n' => 49,
+        'm' => 50,
+        '1' => 2,
+        '2' => 3,
+        '3' => 4,
+        '4' => 5,
+        '5' => 6,
+        '6' => 7,
+        '7' => 8,
+        '8' => 9,
+        '9' => 10,
+        '0' => 11,
+        ' ' => 57,
+        '.' => 52,
+        '-' => 12,
+        _ => return None,
+    };
+    Some((code, c.is_ascii_uppercase()))
+}
+
+/// Type `text` into the rename/new-folder prompt.
+fn type_str(writer: &OwnedFd, text: &str) {
+    for c in text.chars() {
+        let (code, shift) = evdev_char(c).unwrap_or_else(|| panic!("no evdev code for {c:?}"));
+        if shift {
+            rustix::io::write(writer, &key_bytes(42, 1)).unwrap();
+        }
+        press(writer, code);
+        if shift {
+            rustix::io::write(writer, &key_bytes(42, 0)).unwrap();
+        }
+    }
 }
 
 /// A temp tree: `root/adir/inside.txt`, `root/bfile.txt`,
@@ -135,11 +216,11 @@ fn wait_event(
 }
 
 /// The window is 640x400, centered on 1024x768 at (192, 184).
-/// Row 0 is at window y 64..88 (fill), row 1 at 92..116.
+/// Row 0 is at window y 88..112 (fill), row 1 at 116..140.
 const BLUE: [u8; 4] = [0x3E, 0x88, 0xFF, 0xFF];
 const DARK: [u8; 4] = [0x2E, 0x2E, 0x2E, 0xFF];
-const ROW0_Y: u32 = 184 + 64 + 12;
-const ROW1_Y: u32 = 184 + 92 + 12;
+const ROW0_Y: u32 = 184 + 88 + 12;
+const ROW1_Y: u32 = 184 + 116 + 12;
 
 fn spawn_files(
     wl_socket: &str,
@@ -289,10 +370,10 @@ fn files_pointer_hover_and_double_click() {
 
     // The pointer starts at the output center (512, 384) —
     // surface-local (320, 200), over row 4's slot, past the
-    // 3 entries, so no selection change. Move up 96 px to
-    // row 1's center (global y 288, local y 104): hover
+    // 3 entries, so no selection change. Move up 72 px to
+    // row 1's center (global y 312, local y 128): hover
     // selects row 1 and the blue row moves.
-    rustix::io::write(&input_writer, &event_bytes(2, 1, -96)).unwrap(); // REL_Y
+    rustix::io::write(&input_writer, &event_bytes(2, 1, -72)).unwrap(); // REL_Y
     let moved = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
         matches!(e, FilesEvent::SelectionChanged(1))
     });
@@ -530,10 +611,10 @@ fn files_delete_cancel_then_confirm() {
     })
     .expect("Space did not check zfile.txt");
 
-    // Click the header Delete button: local center (580,24)
-    // -> global (772,208); pointer starts at (512,384).
-    rustix::io::write(&input_writer, &event_bytes(2, 0, 260)).unwrap(); // REL_X
-    rustix::io::write(&input_writer, &event_bytes(2, 1, -176)).unwrap(); // REL_Y
+    // Click the toolbar Delete button: local center (512,67)
+    // -> global (704,251); pointer starts at (512,384).
+    rustix::io::write(&input_writer, &event_bytes(2, 0, 192)).unwrap(); // REL_X
+    rustix::io::write(&input_writer, &event_bytes(2, 1, -133)).unwrap(); // REL_Y
     rustix::io::write(&input_writer, &event_bytes(1, 0x110, 1)).unwrap(); // BTN_LEFT
     rustix::io::write(&input_writer, &event_bytes(1, 0x110, 0)).unwrap();
     wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
@@ -557,14 +638,14 @@ fn files_delete_cancel_then_confirm() {
     // Delete key (evdev 111) reopens; click the panel's
     // Delete button. Panel for 2 names: local (60,118)
     // 520x164; confirm button local center (509,248) ->
-    // global (701,432). Pointer is at (772,208).
+    // global (701,432). Pointer is at (704,251).
     press(&input_writer, 111); // KEY_DELETE
     wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
         matches!(e, FilesEvent::DeleteConfirmation(2))
     })
     .expect("Delete key did not reopen the confirmation");
-    rustix::io::write(&input_writer, &event_bytes(2, 0, -71)).unwrap(); // REL_X
-    rustix::io::write(&input_writer, &event_bytes(2, 1, 224)).unwrap(); // REL_Y
+    rustix::io::write(&input_writer, &event_bytes(2, 0, -3)).unwrap(); // REL_X
+    rustix::io::write(&input_writer, &event_bytes(2, 1, 181)).unwrap(); // REL_Y
     rustix::io::write(&input_writer, &event_bytes(1, 0x110, 1)).unwrap(); // BTN_LEFT
     rustix::io::write(&input_writer, &event_bytes(1, 0x110, 0)).unwrap();
     wait_event(
@@ -589,6 +670,147 @@ fn files_delete_cancel_then_confirm() {
     });
     assert!(after, "listing did not repaint after deletion");
 
+    press(&input_writer, 1); // KEY_ESC
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::Quit)
+    })
+    .expect("files never quit on Esc");
+    let done = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("files thread never returned");
+    assert!(done.is_ok(), "files run failed: {done:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&wl_socket);
+}
+
+#[test]
+fn files_copy_paste_rename_new_folder() {
+    let _guard = lock();
+    let tag = "clipboard";
+    let root = make_tree(tag);
+    let wl_socket = format!("/tmp/rust-files-it-wl-{tag}-{}.sock", std::process::id());
+    let (mut comp, input_writer) = make_compositor(&wl_socket);
+    let (ev_rx, done_rx) = spawn_files(&wl_socket, root.clone());
+    let adir = root.join("adir").display().to_string();
+
+    let shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 512, ROW0_Y) == BLUE)
+            .unwrap_or(false)
+    });
+    assert!(shown, "file manager window never appeared in the frame");
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::Entered)
+    })
+    .expect("files never got keyboard enter");
+
+    // Down to bfile.txt, Ctrl+C copies the cursor row
+    // (evdev KEY_DOWN 108, KEY_C 46 with Ctrl held).
+    press(&input_writer, 108);
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::SelectionChanged(1))
+    })
+    .expect("Down did not move the selection");
+    chord(&input_writer, false, 46); // Ctrl+C
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::ClipboardChanged(1))
+    })
+    .expect("Ctrl+C did not copy");
+    wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::StatusChanged(s) if s.contains("COPIED")),
+    )
+    .expect("copy did not report in the status line");
+
+    // Up to adir, Enter in, Ctrl+V pastes there. The
+    // clipboard survived the navigation.
+    press(&input_writer, 103); // KEY_UP
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::SelectionChanged(0))
+    })
+    .expect("Up did not move the selection back");
+    press(&input_writer, 28); // KEY_ENTER
+    wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::Navigated(p) if *p == adir),
+    )
+    .expect("Enter did not navigate into adir");
+    chord(&input_writer, false, 47); // Ctrl+V
+    wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::StatusChanged(s) if s == "PASTED 1 ITEM: bfile.txt"),
+    )
+    .expect("Ctrl+V did not paste into adir");
+    // On disk, with contents; the original is untouched.
+    assert_eq!(std::fs::read(root.join("adir/bfile.txt")).unwrap(), b"hi");
+    assert!(root.join("bfile.txt").exists());
+
+    // F2 (evdev 60) renames the pasted file (selected after
+    // paste): typing replaces the selected name, Enter
+    // confirms.
+    press(&input_writer, 60); // KEY_F2
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::EditOpened)
+    })
+    .expect("F2 did not open the rename prompt");
+    type_str(&input_writer, "renamed");
+    press(&input_writer, 28); // KEY_ENTER
+    wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::StatusChanged(s) if s == "RENAMED bfile.txt TO renamed"),
+    )
+    .expect("rename did not confirm");
+    assert!(root.join("adir/renamed").exists());
+    assert!(!root.join("adir/bfile.txt").exists());
+
+    // Ctrl+Shift+N (evdev KEY_N 49) creates a folder by
+    // typing its name into the prompt.
+    chord(&input_writer, true, 49); // Ctrl+Shift+N
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::EditOpened)
+    })
+    .expect("Ctrl+Shift+N did not open the new-folder prompt");
+    type_str(&input_writer, "newdir");
+    press(&input_writer, 28); // KEY_ENTER
+    wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::StatusChanged(s) if s == "CREATED FOLDER newdir"),
+    )
+    .expect("new folder did not confirm");
+    assert!(root.join("adir/newdir").is_dir());
+
+    // F2 on the new folder (selected after creation), type
+    // a different name, Esc cancels: the name is unchanged
+    // and the app does not quit.
+    press(&input_writer, 60); // KEY_F2
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::EditOpened)
+    })
+    .expect("F2 did not reopen the rename prompt");
+    type_str(&input_writer, "oops");
+    press(&input_writer, 1); // KEY_ESC cancels the edit
+    wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::StatusChanged(s) if s == "RENAME CANCELLED"),
+    )
+    .expect("Esc did not cancel the rename");
+    assert!(root.join("adir/newdir").is_dir());
+    assert!(!root.join("adir/oops").exists());
+
+    // Esc with no prompt open quits cleanly.
     press(&input_writer, 1); // KEY_ESC
     wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
         matches!(e, FilesEvent::Quit)

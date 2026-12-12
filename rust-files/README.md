@@ -32,14 +32,19 @@ uppercase-only on purpose (lowercase folds to uppercase, so
 later piece.
 
 The header has Back / Forward / Up buttons on the left
-(drawn triangle glyphs), the current path in the middle
+(drawn triangle glyphs) and the current path after them
 (truncated from the left when it is too long, so the deepest
-directory stays visible), and a Delete button on the right
-(`DEL` on narrow windows). Buttons have honest disabled
-states — dimmed, and clicking one does nothing: Back and
-Forward follow the history stacks, Up disables at `/`, and
-Delete disables when nothing is checked. Enabled buttons
-highlight on hover (Pluto blue; purple for Delete).
+directory stays visible). Under it, a toolbar holds the
+file-operation buttons: Copy, Cut, Paste, Rename, New
+Folder, Delete (labels abbreviate to `NEW` / `DEL`, then
+shrink to smaller text, on narrow windows). Buttons have
+honest disabled states — dimmed, and clicking one does
+nothing: Back and Forward follow the history stacks, Up
+disables at `/`, Copy/Cut need a checked item or a cursor
+row, Paste needs a non-empty clipboard, Rename needs
+exactly one target (one checked item, or the cursor row),
+Delete needs a checked item. Enabled buttons highlight on
+hover (Pluto blue; purple for Delete).
 Each row is a checkbox (purple fill with a white check when
 the entry is multi-selected — distinct from the blue cursor
 row; a checked entry's name is also purple when it is not
@@ -70,9 +75,13 @@ shows the scroll offset. With no overflow there is no bar.
 | Space | Check / uncheck the cursor row (multi-select) |
 | Shift+Up / Shift+Down | Extend the checked selection |
 | Ctrl+A | Check every visible entry |
+| Ctrl+C / Ctrl+X | Copy / cut the checked entries (or cursor row) |
+| Ctrl+V | Paste into the current directory |
+| F2 | Rename the checked entry (or cursor row) |
+| Ctrl+Shift+N | New folder |
 | Delete | Delete the checked entries (confirmation first) |
 | `.` | Toggle hidden files |
-| Esc | Quit (or cancel the delete confirmation) |
+| Esc | Quit (or cancel the delete confirmation / name prompt) |
 
 Up/Down **clamp** rather than wrap — a deliberate difference
 from the launcher, whose short service list wraps: one extra
@@ -121,6 +130,61 @@ not exist yet. Partial failures are reported item by item
 in the status line (`DELETED 2, FAILED 1: NAME - REASON`),
 never silently skipped, and failed items stay checked.
 
+**Copy, cut, paste.** Ctrl+C / Ctrl+X (or the toolbar
+buttons) take the checked entries, or the cursor row when
+nothing is checked, into an **internal clipboard** — there
+is no `wl_data_device` yet, so copy/paste does not
+interoperate with other apps. The clipboard survives
+navigation (that is the point; the checked set still clears
+as above), the status line says what is held
+(`3 ITEMS COPIED - CTRL+V TO PASTE`), and the footer keeps
+a `3 COPIED` / `1 CUT` label up until the clipboard
+empties. Ctrl+V pastes into the current directory: copy is
+recursive (directories copy whole, symlinks are recreated
+as links — the target is never followed), cut is a move
+(rename, with a copy+delete fallback when source and
+destination are on different filesystems). Paste **never
+overwrites**: a name that already exists is auto-suffixed
+(`name copy`, `name copy 2`, …, on the whole name, so
+`file.txt` becomes `file.txt copy`) and the status line
+reports the final names. Refused, with the reason named:
+pasting a directory into itself or its own subdirectory
+(per item), and cut-pasting into the directory the items
+were cut from (whole paste; the clipboard is kept so you
+can navigate elsewhere). Partial failures are reported
+item by item (`PASTED 2, FAILED 1: NAME - REASON`); a
+copy that fails part-way through a directory leaves the
+partial copy in place, like `cp`. After a paste the
+listing refreshes, checks clear, and the first pasted item
+is selected. Copy keeps the clipboard for another paste;
+cut clears the items that moved and keeps the failures.
+
+**Rename and new folder.** F2 (or Rename) renames the
+single checked entry, or the cursor row when nothing is
+checked; several checked entries disable it — rename is a
+single-item operation. Ctrl+Shift+N (or New Folder) makes
+a folder, prefilled `new folder`. Both open the same
+text-field prompt with the prefilled name **selected**:
+typing replaces it whole, arrow keys / Home / End drop
+the selection and edit in place, Backspace/Delete edit,
+Enter (or the panel button) confirms, Esc cancels without
+quitting. While the prompt is open all typing goes to the
+field — `.`, Space, everything — and Ctrl/Alt combos are
+ignored so they cannot corrupt the edit. Typing is a fixed
+US layout with Shift for capitals and symbols (no Caps
+Lock). An empty name, a name containing `/`, `.`/`..`, or
+a name that already exists is refused with the reason in
+the status line and the prompt stays open to fix it;
+nothing is renamed or created. Renaming to the same name
+is a no-op that says so. After a successful rename or
+creation the listing refreshes with the result selected.
+Two display limits, both from the 5x7 font: lowercase
+folds to uppercase in the field and the listing (the real
+filename keeps its case — renaming `notes.txt` by typing
+`NOTES.TXT` really does change the case), and characters
+outside the font (`[ ] { } ;` backtick `~ \ | ^ $`) type
+and save fine but render blank.
+
 **Errors never crash.** A directory that cannot be read
 (permission denied, or vanished since the listing) leaves
 the browser where it was, with the reason in the status
@@ -130,9 +194,12 @@ still listed (marker `[-]`).
 
 ## Pointer
 
-- **Header buttons** — Back / Forward / Up / Delete are
+- **Header and toolbar buttons** — Back / Forward / Up and
+  Copy / Cut / Paste / Rename / New Folder / Delete are
   clickable; disabled ones are dimmed and inert. The mouse
-  **side buttons** go Back / Forward too.
+  **side buttons** go Back / Forward too. While a
+  confirmation or name prompt is open, only its buttons
+  respond.
 - **Hover** over a row selects it (without opening); hover
   over a button highlights it.
 - **Single click** (left button) selects the row.
@@ -173,7 +240,8 @@ and recreates them at the new size.
 
 ## What is NOT in this slice
 
-Opening files (waits for an editor app), create / rename /
-copy / move, recursive delete (non-empty directories are
+Opening files (waits for an editor app), clipboard
+interoperability with other apps (`wl_data_device`),
+drag and drop, recursive delete (non-empty directories are
 refused for now), a trash/recycle bin, sorting options,
 icons, thumbnails, a path text-entry, search, or tabs.

@@ -14,18 +14,27 @@
 //! to the first/last entry, PageUp/PageDown move by a
 //! screenful, Space checks/unchecks the cursor row for
 //! multi-select (Shift+Up/Down extends, Ctrl+A checks all),
-//! Delete (key or header button) opens the delete
-//! confirmation, `.` toggles hidden files, Esc quits.
-//! Pointer: the header Back/Forward/Up/Delete buttons are
-//! clickable (dimmed and inert when disabled), hover over a
-//! row selects it, a left click selects, a double-click (two
+//! Ctrl+C/X copy/cut the checked items (or cursor row) to the
+//! internal clipboard, Ctrl+V pastes, F2 renames, Ctrl+Shift+N
+//! makes a new folder, Delete (key or toolbar button) opens
+//! the delete confirmation, `.` toggles hidden files, Esc
+//! quits. Pointer: the header Back/Forward/Up buttons and the
+//! toolbar Copy/Cut/Paste/Rename/New Folder/Delete buttons
+//! are clickable (dimmed and inert when disabled), hover over
+//! a row selects it, a left click selects, a double-click (two
 //! presses on the same row within 400 ms) opens it, the
 //! mouse side buttons go Back/Forward, the wheel scrolls the
 //! list 3 rows per step without moving the selection, and
 //! leaving the window clears the hover. While the delete
 //! confirmation is up it captures input: Enter/Y or the
 //! Delete button confirms, Esc/N or Cancel cancels, and
-//! nothing is deleted before that confirm.
+//! nothing is deleted before that confirm. While a rename /
+//! new-folder prompt is open it captures input instead: all
+//! typing goes to the text field (US layout, Shift for
+//! capitals and symbols), Backspace/Delete edit, Left/Right/
+//! Home/End move the cursor, Enter confirms, Esc cancels
+//! (it does not quit), and Ctrl/Alt combos are ignored so
+//! they cannot corrupt the edit.
 //!
 //! The event loop waits on the Wayland socket with no timeout
 //! (no clock to tick). The shm buffer is a single memfd
@@ -51,10 +60,11 @@ use wayland_protocols::xdg::shell::client::{
     xdg_wm_base::XdgWmBase,
 };
 
-use crate::model::{Browser, OpenOutcome};
+use crate::model::{Browser, ClipboardMode, OpenOutcome};
 use crate::ui::{
-    confirm_button_at, header_button_at, header_button_enabled, render, row_at, visible_rows,
-    ConfirmButton, HeaderButton, Hover,
+    confirm_button_at, edit_button_at, header_button_at, header_button_enabled, render, row_at,
+    toolbar_button_at, toolbar_button_enabled, visible_rows, ConfirmButton, EditButton,
+    HeaderButton, Hover, ToolbarButton,
 };
 
 /// Internal key codes: XKB keycodes (evdev code + 8). The
@@ -79,8 +89,13 @@ pub const KEY_DOT: u32 = 60; // evdev KEY_DOT 52
 pub const KEY_SPACE: u32 = 65; // evdev KEY_SPACE 57
 pub const KEY_DELETE: u32 = 119; // evdev KEY_DELETE 111
 pub const KEY_A: u32 = 38; // evdev KEY_A 30
+pub const KEY_C: u32 = 54; // evdev KEY_C 46
+pub const KEY_X: u32 = 53; // evdev KEY_X 45
+pub const KEY_V: u32 = 55; // evdev KEY_V 47
 pub const KEY_Y: u32 = 29; // evdev KEY_Y 21
 pub const KEY_N: u32 = 57; // evdev KEY_N 49
+pub const KEY_F2: u32 = 68; // evdev KEY_F2 60
+pub const KEY_KP_ENTER: u32 = 104; // evdev KEY_KPENTER 96
 /// Modifier keys, tracked from press/release (and seeded
 /// from the keyboard enter event's held-keys list).
 pub const KEY_LEFTSHIFT: u32 = 50; // evdev 42
@@ -106,6 +121,73 @@ const MOD_LCTRL: u8 = 1 << 2;
 const MOD_RCTRL: u8 = 1 << 3;
 const MOD_LALT: u8 = 1 << 4;
 const MOD_RALT: u8 = 1 << 5;
+
+/// The character a key types in the rename/new-folder
+/// prompt: fixed US layout, Shift for capitals and symbols
+/// (no keymap parsing, no Caps Lock — the same fixed-layout
+/// choice the terminal makes). `key` is the internal XKB
+/// code. `None` for keys that type nothing (function keys,
+/// arrows, modifiers — those are handled before this is
+/// consulted). Characters outside the 5x7 font (`[ ] { } ;`
+/// backtick `~ \ | ^ $`) still insert — they are legal in
+/// filenames — but render blank in the field and the
+/// listing, as documented in the README.
+pub fn key_char(key: u32, shift: bool) -> Option<char> {
+    let (plain, shifted) = match key {
+        // Number row.
+        10 => ('1', '!'),
+        11 => ('2', '@'),
+        12 => ('3', '#'),
+        13 => ('4', '$'),
+        14 => ('5', '%'),
+        15 => ('6', '^'),
+        16 => ('7', '&'),
+        17 => ('8', '*'),
+        18 => ('9', '('),
+        19 => ('0', ')'),
+        20 => ('-', '_'),
+        21 => ('=', '+'),
+        // Letter rows.
+        24 => ('q', 'Q'),
+        25 => ('w', 'W'),
+        26 => ('e', 'E'),
+        27 => ('r', 'R'),
+        28 => ('t', 'T'),
+        29 => ('y', 'Y'),
+        30 => ('u', 'U'),
+        31 => ('i', 'I'),
+        32 => ('o', 'O'),
+        33 => ('p', 'P'),
+        34 => ('[', '{'),
+        35 => (']', '}'),
+        38 => ('a', 'A'),
+        39 => ('s', 'S'),
+        40 => ('d', 'D'),
+        41 => ('f', 'F'),
+        42 => ('g', 'G'),
+        43 => ('h', 'H'),
+        44 => ('j', 'J'),
+        45 => ('k', 'K'),
+        46 => ('l', 'L'),
+        47 => (';', ':'),
+        48 => ('\'', '"'),
+        49 => ('`', '~'),
+        51 => ('\\', '|'),
+        52 => ('z', 'Z'),
+        53 => ('x', 'X'),
+        54 => ('c', 'C'),
+        55 => ('v', 'V'),
+        56 => ('b', 'B'),
+        57 => ('n', 'N'),
+        58 => ('m', 'M'),
+        59 => (',', '<'),
+        60 => ('.', '>'),
+        61 => ('/', '?'),
+        65 => (' ', ' '),
+        _ => return None,
+    };
+    Some(if shift { shifted } else { plain })
+}
 
 /// Two left presses on the same row within this window count
 /// as a double-click (and open the entry).
@@ -148,6 +230,10 @@ pub enum FilesEvent {
     CheckedChanged(usize),
     /// The delete confirmation opened (items in the plan).
     DeleteConfirmation(usize),
+    /// The clipboard contents changed (items now held).
+    ClipboardChanged(usize),
+    /// A rename / new-folder prompt opened.
+    EditOpened,
     /// The pointer left our surface; the hover is cleared.
     PointerLeft,
     /// The window was resized (new size in px).
@@ -363,23 +449,28 @@ impl FilesState {
     }
 
     /// Pointer at surface-local point (`x`, `y`): update the
-    /// button hover, and (when no confirmation is capturing
-    /// input) move the row selection there without opening.
-    /// While the delete confirmation is up, only its buttons
-    /// hover — the listing underneath is inert.
+    /// button hover, and (when no panel is capturing input)
+    /// move the row selection there without opening. While
+    /// the delete confirmation or a rename/new-folder prompt
+    /// is up, only its buttons hover — the listing underneath
+    /// is inert.
     fn pointer_moved(&mut self, x: f64, y: f64) {
         self.pointer_pos = Some((x, y));
         let (w, h) = self.window_size;
-        let hover = if self.browser.pending_delete().is_some() {
+        let hover = if self.browser.edit_state().is_some() {
+            edit_button_at(&self.browser, x as i32, y as i32, w, h).map(Hover::Edit)
+        } else if self.browser.pending_delete().is_some() {
             confirm_button_at(&self.browser, x as i32, y as i32, w, h).map(Hover::Confirm)
+        } else if let Some(button) = header_button_at(x as i32, y as i32) {
+            Some(Hover::Header(button))
         } else {
-            header_button_at(x as i32, y as i32, w).map(Hover::Header)
+            toolbar_button_at(x as i32, y as i32, w).map(Hover::Toolbar)
         };
         if hover != self.hover {
             self.hover = hover;
             self.dirty = true;
         }
-        if self.browser.pending_delete().is_some() {
+        if self.browser.pending_delete().is_some() || self.browser.edit_state().is_some() {
             return;
         }
         let Some(row) = row_at(&self.browser, x as i32, y as i32, w, h) else {
@@ -464,7 +555,7 @@ impl FilesState {
     }
 
     /// Open the delete confirmation for the checked items —
-    /// Delete key or header button. Nothing is deleted yet.
+    /// Delete key or toolbar button. Nothing is deleted yet.
     fn begin_delete(&mut self) {
         self.last_click = None;
         if self.browser.begin_delete() {
@@ -496,6 +587,74 @@ impl FilesState {
     /// button. Nothing deleted, checks kept.
     fn cancel_delete(&mut self) {
         self.browser.cancel_delete();
+        self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
+        self.dirty = true;
+    }
+
+    /// Copy or cut the checked items (or cursor row) —
+    /// Ctrl+C / Ctrl+X or the toolbar buttons.
+    fn copy_selection(&mut self, mode: ClipboardMode) {
+        self.last_click = None;
+        if self.browser.copy_selection(mode) {
+            let n = self.browser.clipboard().map(|c| c.items.len()).unwrap_or(0);
+            self.emit(FilesEvent::ClipboardChanged(n));
+        }
+        self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
+        self.dirty = true;
+    }
+
+    /// Paste the clipboard into the current directory —
+    /// Ctrl+V or the Paste button.
+    fn paste(&mut self) {
+        self.last_click = None;
+        if self.browser.paste().is_some() {
+            let n = self.browser.clipboard().map(|c| c.items.len()).unwrap_or(0);
+            self.emit(FilesEvent::ClipboardChanged(n));
+            self.emit(FilesEvent::CheckedChanged(0));
+            self.emit(FilesEvent::SelectionChanged(self.browser.selected));
+        }
+        self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
+        self.dirty = true;
+    }
+
+    /// Open the rename prompt — F2 or the Rename button.
+    fn begin_rename(&mut self) {
+        self.last_click = None;
+        if self.browser.begin_rename() {
+            self.emit(FilesEvent::EditOpened);
+        } else {
+            self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
+        }
+        self.dirty = true;
+    }
+
+    /// Open the new-folder prompt — Ctrl+Shift+N or the New
+    /// Folder button.
+    fn begin_new_folder(&mut self) {
+        self.last_click = None;
+        self.browser.begin_new_folder();
+        self.emit(FilesEvent::EditOpened);
+        self.dirty = true;
+    }
+
+    /// Confirm the rename/new-folder prompt — Enter or the
+    /// panel's confirm button. A refused name keeps the
+    /// prompt open with the reason in the status line.
+    fn confirm_edit(&mut self) {
+        self.last_click = None;
+        if self.browser.confirm_edit() {
+            self.emit(FilesEvent::SelectionChanged(self.browser.selected));
+            self.emit(FilesEvent::CheckedChanged(self.browser.checked_count()));
+        }
+        self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
+        self.dirty = true;
+    }
+
+    /// Cancel the rename/new-folder prompt — Esc or the
+    /// Cancel button. Nothing renamed or created; the app
+    /// does not quit.
+    fn cancel_edit(&mut self) {
+        self.browser.cancel_edit();
         self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
         self.dirty = true;
     }
@@ -541,9 +700,9 @@ impl FilesState {
     /// sends axis events without frames would never scroll
     /// here — documented, not papered over.
     fn apply_wheel(&mut self) {
-        if self.browser.pending_delete().is_some() {
-            // The confirmation captures input; the listing
-            // underneath does not scroll.
+        if self.browser.pending_delete().is_some() || self.browser.edit_state().is_some() {
+            // A panel captures input; the listing underneath
+            // does not scroll.
             self.wheel_steps = 0;
             self.wheel_value = 0.0;
             return;
@@ -746,9 +905,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for FilesState {
                     return;
                 }
                 // Mouse side buttons: Back / Forward. Inert
-                // while the delete confirmation captures input.
+                // while a panel captures input.
                 if button == BTN_SIDE || button == BTN_EXTRA {
-                    if state.browser.pending_delete().is_none() {
+                    if state.browser.pending_delete().is_none()
+                        && state.browser.edit_state().is_none()
+                    {
                         if button == BTN_SIDE {
                             state.go_back();
                         } else {
@@ -764,6 +925,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for FilesState {
                     return;
                 };
                 let (w, h) = state.window_size;
+                // Rename/new-folder prompt up: only its
+                // buttons respond.
+                if state.browser.edit_state().is_some() {
+                    match edit_button_at(&state.browser, x as i32, y as i32, w, h) {
+                        Some(EditButton::Confirm) => state.confirm_edit(),
+                        Some(EditButton::Cancel) => state.cancel_edit(),
+                        None => {}
+                    }
+                    return;
+                }
                 // Confirmation up: only its buttons respond.
                 if state.browser.pending_delete().is_some() {
                     match confirm_button_at(&state.browser, x as i32, y as i32, w, h) {
@@ -775,13 +946,26 @@ impl Dispatch<wl_pointer::WlPointer, ()> for FilesState {
                 }
                 // Header buttons: enabled ones act, disabled
                 // ones honestly do nothing.
-                if let Some(button) = header_button_at(x as i32, y as i32, w) {
+                if let Some(button) = header_button_at(x as i32, y as i32) {
                     if header_button_enabled(&state.browser, button) {
                         match button {
                             HeaderButton::Back => state.go_back(),
                             HeaderButton::Forward => state.go_forward(),
                             HeaderButton::Up => state.go_parent(),
-                            HeaderButton::Delete => state.begin_delete(),
+                        }
+                    }
+                    return;
+                }
+                // Toolbar buttons, same honest-disabled rule.
+                if let Some(button) = toolbar_button_at(x as i32, y as i32, w) {
+                    if toolbar_button_enabled(&state.browser, button) {
+                        match button {
+                            ToolbarButton::Copy => state.copy_selection(ClipboardMode::Copy),
+                            ToolbarButton::Cut => state.copy_selection(ClipboardMode::Cut),
+                            ToolbarButton::Paste => state.paste(),
+                            ToolbarButton::Rename => state.begin_rename(),
+                            ToolbarButton::NewFolder => state.begin_new_folder(),
+                            ToolbarButton::Delete => state.begin_delete(),
                         }
                     }
                     return;
@@ -890,9 +1074,57 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for FilesState {
                 if state.browser.pending_delete().is_some() {
                     if pressed {
                         match key {
-                            KEY_ENTER | KEY_Y => state.confirm_delete(),
+                            KEY_ENTER | KEY_KP_ENTER | KEY_Y => state.confirm_delete(),
                             KEY_ESC | KEY_N => state.cancel_delete(),
                             _ => {}
+                        }
+                    }
+                    return;
+                }
+                // The rename/new-folder prompt captures the
+                // keyboard: all typing goes to the text field
+                // (including `.` and Space), Backspace/Delete
+                // edit, Left/Right/Home/End move the cursor,
+                // Enter confirms, Esc cancels the edit (it
+                // does not quit). Ctrl/Alt combos are ignored
+                // so they cannot corrupt the edit. Typing and
+                // cursor keys repeat on hold; Enter/Esc fire
+                // once per press.
+                if state.browser.edit_state().is_some() {
+                    match key {
+                        KEY_ENTER | KEY_KP_ENTER if pressed => state.confirm_edit(),
+                        KEY_ESC if pressed => state.cancel_edit(),
+                        KEY_BACKSPACE => {
+                            state.browser.edit_backspace();
+                            state.dirty = true;
+                        }
+                        KEY_DELETE => {
+                            state.browser.edit_delete_char();
+                            state.dirty = true;
+                        }
+                        KEY_LEFT => {
+                            state.browser.edit_move_cursor(-1);
+                            state.dirty = true;
+                        }
+                        KEY_RIGHT => {
+                            state.browser.edit_move_cursor(1);
+                            state.dirty = true;
+                        }
+                        KEY_HOME => {
+                            state.browser.edit_cursor_home();
+                            state.dirty = true;
+                        }
+                        KEY_END => {
+                            state.browser.edit_cursor_end();
+                            state.dirty = true;
+                        }
+                        _ => {
+                            if !state.ctrl_held() && !state.alt_held() {
+                                if let Some(c) = key_char(key, state.shift_held()) {
+                                    state.browser.edit_insert(c);
+                                    state.dirty = true;
+                                }
+                            }
                         }
                     }
                     return;
@@ -908,13 +1140,26 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for FilesState {
                     }
                     return;
                 }
-                // Ctrl+A checks everything visible; other
-                // Ctrl combos do nothing.
+                // Ctrl combos: A checks everything visible,
+                // C/X copy/cut, V pastes, Shift+N makes a new
+                // folder. Other Ctrl combos do nothing. All
+                // fire once per press.
                 if state.ctrl_held() {
-                    if key == KEY_A && pressed {
-                        state.browser.check_all();
-                        state.dirty = true;
-                        state.emit(FilesEvent::CheckedChanged(state.browser.checked_count()));
+                    if pressed {
+                        match key {
+                            KEY_A => {
+                                state.browser.check_all();
+                                state.dirty = true;
+                                state.emit(FilesEvent::CheckedChanged(
+                                    state.browser.checked_count(),
+                                ));
+                            }
+                            KEY_C => state.copy_selection(ClipboardMode::Copy),
+                            KEY_X => state.copy_selection(ClipboardMode::Cut),
+                            KEY_V => state.paste(),
+                            KEY_N if state.shift_held() => state.begin_new_folder(),
+                            _ => {}
+                        }
                     }
                     return;
                 }
@@ -929,7 +1174,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for FilesState {
                 }
                 // Movement keys repeat on hold (the compositor
                 // sends Repeated); action keys (Enter, Esc, `.`,
-                // Space, Delete, Home, End) fire once per
+                // Space, Delete, F2, Home, End) fire once per
                 // press, so holding Enter cannot tunnel through
                 // directories and holding Space cannot flicker
                 // a check.
@@ -959,8 +1204,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for FilesState {
                     KEY_BACKSPACE | KEY_LEFT => {
                         state.go_parent();
                     }
-                    KEY_ENTER | KEY_RIGHT if pressed => {
+                    KEY_ENTER | KEY_KP_ENTER | KEY_RIGHT if pressed => {
                         state.open_selected();
+                    }
+                    KEY_F2 if pressed => {
+                        state.begin_rename();
                     }
                     KEY_SPACE if pressed => {
                         let n = state.browser.toggle_checked();
