@@ -836,8 +836,12 @@ pub fn run(opts: FilesOptions, report: Option<Sender<FilesEvent>>) -> Result<(),
         std::thread::sleep(Duration::from_millis(2));
     }
 
-    // Open the window: surface + xdg_surface + toplevel. The
-    // first commit happens on the configure.
+    // Open the window: surface + xdg_surface + toplevel, then
+    // commit the surface once with no buffer. xdg-shell
+    // requires that initial commit before the compositor sends
+    // the first configure — KWin waits for it, so without it
+    // the window never appears. The first frame is committed
+    // by redraw() once the configure arrives.
     let surface = state.compositor.as_ref().unwrap().create_surface(&qh, ());
     let xdg_surface = state
         .xdg_wm_base
@@ -847,6 +851,7 @@ pub fn run(opts: FilesOptions, report: Option<Sender<FilesEvent>>) -> Result<(),
     let toplevel = xdg_surface.get_toplevel(&qh, ());
     toplevel.set_title("RustOS Files".to_string());
     toplevel.set_app_id("rust-files".to_string());
+    surface.commit();
     state.surface = Some(surface);
     state.xdg_surface = Some(xdg_surface);
     state.toplevel = Some(toplevel);

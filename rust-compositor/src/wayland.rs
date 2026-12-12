@@ -12,6 +12,10 @@
 //! - A surface + toplevel it can attach an shm buffer to; on
 //!   commit the buffer's pixels land in the frame at the window's
 //!   position (see [`crate::windows`] for the placement rule).
+//!   The initial xdg configure is sent only after the client's
+//!   first commit following `get_toplevel`, as xdg-shell
+//!   requires and KWin enforces — a client that skips that
+//!   initial commit is never configured.
 //! - Keyboard focus when its toplevel is the topmost mapped
 //!   window: `wl_keyboard.enter` on focus, `key` events for every
 //!   evdev key the compositor reads, `leave` when focus moves.
@@ -810,6 +814,24 @@ impl Dispatch<WlSurface, (), WaylandState> for WaylandState {
             Request::SetOpaqueRegion { .. } | Request::SetInputRegion { .. } => {}
             Request::Commit => {
                 state.windows.commit(&resource.id());
+                // xdg-shell: the initial configure goes out only
+                // after the client's first commit following
+                // get_toplevel (a commit with no buffer). Sending
+                // it at toplevel creation instead let our own
+                // clients skip that commit and hang invisible on
+                // spec-strict compositors (KWin) while every
+                // in-process test passed.
+                if let Some((xdg_surface, toplevel)) =
+                    state.windows.take_initial_configure(&resource.id())
+                {
+                    // Initial configure: 0x0 means the client
+                    // picks its size. The toplevel configure goes
+                    // first, then the xdg_surface configure
+                    // carrying the serial the client acks.
+                    let serial = state.next_serial();
+                    toplevel.configure(0, 0, vec![]);
+                    xdg_surface.configure(serial);
+                }
             }
             Request::SetBufferTransform { .. }
             | Request::SetBufferScale { .. }
@@ -1053,14 +1075,11 @@ impl Dispatch<XdgSurface, (), WaylandState> for WaylandState {
                     return;
                 };
                 let toplevel = data_init.init(id, ());
-                state.windows.set_toplevel(surface_id, toplevel.clone());
-                // Initial configure: 0x0 means the client picks
-                // its size. The toplevel configure goes first,
-                // then the xdg_surface configure carrying the
-                // serial the client acks.
-                let serial = state.next_serial();
-                toplevel.configure(0, 0, vec![]);
-                resource.configure(serial);
+                state.windows.set_toplevel(surface_id, toplevel);
+                // No configure yet: xdg-shell requires the client
+                // to commit the surface once (with no buffer)
+                // first. The initial configure is sent from the
+                // wl_surface commit handler, like KWin does.
             }
             xdg_surface::Request::GetPopup { id, .. } => {
                 // No popups in this slice: the resource is

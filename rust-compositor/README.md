@@ -113,6 +113,13 @@ which still does not build here:
 - `xdg_wm_base` v3 + `xdg_surface` + `xdg_toplevel` —
   toplevel windows. (Popups are accepted and ignored.)
 
+**Initial configure:** sent only after the client's first
+commit following `get_toplevel`, as xdg-shell requires and
+KWin enforces. A client that skips that initial commit (no
+buffer) is never configured and its window never appears —
+deliberately strict, so our own clients cannot pass here and
+hang invisible on a real compositor.
+
 **Window placement:** a mapped toplevel is centered on the
 output at its buffer size, clipped to the origin. No tiling,
 no overlap policy yet — windows stack in map order, newest

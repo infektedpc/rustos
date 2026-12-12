@@ -95,6 +95,9 @@ impl ClientState {
             .get_xdg_surface(&surface, qh, ());
         let toplevel = xdg_surface.get_toplevel(qh, ());
         toplevel.set_title(title.clone());
+        // xdg-shell initial commit (no buffer): the compositor
+        // sends the first configure only after this, like KWin.
+        surface.commit();
         self.surface = Some(surface);
         self.xdg_surface = Some(xdg_surface);
         self.toplevel = Some(toplevel);

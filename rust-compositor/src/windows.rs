@@ -140,6 +140,11 @@ pub struct Window {
     pub geometry: Option<(i32, i32, i32, i32)>,
     /// Last configure serial the client acked, if any.
     pub acked_serial: Option<u32>,
+    /// True once the initial xdg configure has been sent. It is
+    /// sent only after the client's first commit following
+    /// `get_toplevel` (the xdg-shell initial commit), matching
+    /// spec-strict compositors like KWin.
+    initial_configure_sent: bool,
     /// Frame callbacks to fire after the next present.
     pub frame_callbacks: Vec<WlCallback>,
     /// An attach that arrived since the last commit: `Some(id)`
@@ -233,6 +238,7 @@ impl WindowManager {
             mapped: false,
             geometry: None,
             acked_serial: None,
+            initial_configure_sent: false,
             frame_callbacks: Vec::new(),
             pending_attach: None,
             pending_callbacks: Vec::new(),
@@ -472,7 +478,33 @@ impl WindowManager {
         self.toplevels.insert(toplevel.id(), surface_id.clone());
         if let Some(w) = self.window_mut(&surface_id) {
             w.toplevel = Some(toplevel);
+            // A new toplevel role needs a new initial commit
+            // before its initial configure.
+            w.initial_configure_sent = false;
         }
+    }
+
+    /// If this surface has a toplevel whose initial configure
+    /// has not been sent yet, mark it sent and return the
+    /// resources to send it on. Called from the `wl_surface`
+    /// commit handler: xdg-shell requires the client to commit
+    /// the surface once (with no buffer) after creating the
+    /// toplevel, and only then does the compositor send the
+    /// initial configure. A client that never makes that commit
+    /// is never configured — exactly as on KWin — so our own
+    /// clients cannot silently rely on a lenient server again.
+    pub fn take_initial_configure(
+        &mut self,
+        surface_id: &ObjectId,
+    ) -> Option<(XdgSurface, XdgToplevel)> {
+        let w = self.window_mut(surface_id)?;
+        if w.initial_configure_sent {
+            return None;
+        }
+        let xdg_surface = w.xdg_surface.clone()?;
+        let toplevel = w.toplevel.clone()?;
+        w.initial_configure_sent = true;
+        Some((xdg_surface, toplevel))
     }
 
     pub fn surface_for_toplevel(&self, toplevel_id: &ObjectId) -> Option<ObjectId> {
@@ -485,6 +517,7 @@ impl WindowManager {
         if let Some(surface_id) = self.toplevels.remove(toplevel_id) {
             if let Some(w) = self.window_mut(&surface_id) {
                 w.toplevel = None;
+                w.initial_configure_sent = false;
                 w.pixels = None;
                 w.mapped = false;
             }
