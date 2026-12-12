@@ -153,6 +153,15 @@ pub struct Window {
     pending_attach: Option<Option<ObjectId>>,
     /// Frame callbacks requested since the last commit.
     pending_callbacks: Vec<WlCallback>,
+    /// Damage rectangles (x, y, width, height, surface-local)
+    /// requested since the last commit. Honored at commit time
+    /// the way KWin honors them: only damaged regions of a new
+    /// buffer replace the stored pixels, so a commit without
+    /// damage repaints nothing.
+    pending_damage: Vec<(i32, i32, i32, i32)>,
+    /// The buffer currently committed to this surface, if any —
+    /// re-read when a commit carries damage but no new attach.
+    current_buffer: Option<ObjectId>,
 }
 
 /// The window manager: surfaces, toplevels, shm pools and
@@ -242,6 +251,8 @@ impl WindowManager {
             frame_callbacks: Vec::new(),
             pending_attach: None,
             pending_callbacks: Vec::new(),
+            pending_damage: Vec::new(),
+            current_buffer: None,
         });
     }
 
@@ -332,6 +343,17 @@ impl WindowManager {
         }
     }
 
+    /// Record a damage rectangle for the next commit. Both
+    /// `wl_surface.damage` (surface coordinates) and
+    /// `damage_buffer` (buffer coordinates) land here — at
+    /// buffer scale 1, the only scale this slice supports,
+    /// they are the same rectangle.
+    pub fn damage(&mut self, surface_id: &ObjectId, x: i32, y: i32, width: i32, height: i32) {
+        if let Some(w) = self.window_mut(surface_id) {
+            w.pending_damage.push((x, y, width, height));
+        }
+    }
+
     pub fn add_frame_callback(&mut self, surface_id: &ObjectId, callback: WlCallback) {
         if let Some(w) = self.window_mut(surface_id) {
             w.pending_callbacks.push(callback);
@@ -341,6 +363,17 @@ impl WindowManager {
     /// Apply the pending state. Returns the window's title when
     /// this commit mapped it for the first time (the caller logs
     /// it); `None` otherwise.
+    ///
+    /// Damage is honored the way KWin honors it: when an
+    /// already-mapped window commits a same-size buffer, only
+    /// the damaged regions replace the stored pixels — a commit
+    /// with no damage repaints nothing. A first map or a size
+    /// change takes the whole buffer (the initial damage is the
+    /// whole surface). Ignoring damage and repainting the whole
+    /// window on every commit let our own clients skip damage
+    /// entirely and look frozen on KWin — hover and keyboard
+    /// changes committed but never repainted — while every
+    /// in-process test passed.
     pub fn commit(&mut self, surface_id: &ObjectId) -> Option<String> {
         let output_size = self.output_size;
         // Resolve the pending attach first: reading the buffer
@@ -350,14 +383,26 @@ impl WindowManager {
             Nothing,
             Detach,
             Attached {
+                buffer_id: ObjectId,
                 width: u32,
                 height: u32,
                 pixels: Vec<u8>,
             },
         }
-        let pending = {
+        let (pending, damage, current_buffer) = {
             let w = self.window_mut(surface_id)?;
-            w.pending_attach.take()
+            (
+                w.pending_attach.take(),
+                std::mem::take(&mut w.pending_damage),
+                w.current_buffer.clone(),
+            )
+        };
+        // A commit with damage but no new attach re-reads the
+        // currently committed buffer: the client rewrote it in
+        // place and damaged the changed region.
+        let pending = match pending {
+            None if !damage.is_empty() => current_buffer.map(Some),
+            other => other,
         };
         let attach = match pending {
             None => Attach::Nothing,
@@ -376,6 +421,7 @@ impl WindowManager {
                         let (width, height) = (buffer.width as u32, buffer.height as u32);
                         buffer.resource.release();
                         Attach::Attached {
+                            buffer_id,
                             width,
                             height,
                             pixels,
@@ -400,16 +446,42 @@ impl WindowManager {
                 Attach::Detach => {
                     w.pixels = None;
                     w.mapped = false;
+                    w.current_buffer = None;
                 }
                 Attach::Attached {
+                    buffer_id,
                     width,
                     height,
                     pixels,
                 } => {
+                    let same_size =
+                        was_mapped && w.width == width && w.height == height && w.pixels.is_some();
+                    if same_size {
+                        // Copy only the damaged regions over the
+                        // stored pixels; undamaged regions keep
+                        // showing what they showed, exactly as
+                        // on a damage-honoring compositor.
+                        let stored = w.pixels.as_mut().unwrap();
+                        let stride = width as usize * 4;
+                        for (dx, dy, dw, dh) in &damage {
+                            let x0 = (*dx).clamp(0, width as i32) as usize;
+                            let y0 = (*dy).clamp(0, height as i32) as usize;
+                            let x1 = (dx + dw).clamp(0, width as i32) as usize;
+                            let y1 = (dy + dh).clamp(0, height as i32) as usize;
+                            for row in y0..y1 {
+                                let src = row * stride + x0 * 4;
+                                let dst = row * stride + x0 * 4;
+                                let len = (x1 - x0) * 4;
+                                stored[dst..dst + len].copy_from_slice(&pixels[src..src + len]);
+                            }
+                        }
+                    } else {
+                        w.pixels = Some(pixels);
+                    }
                     w.width = width;
                     w.height = height;
-                    w.pixels = Some(pixels);
                     w.mapped = true;
+                    w.current_buffer = Some(buffer_id);
                 }
             }
             w.frame_callbacks.append(&mut w.pending_callbacks);
@@ -520,6 +592,8 @@ impl WindowManager {
                 w.initial_configure_sent = false;
                 w.pixels = None;
                 w.mapped = false;
+                w.current_buffer = None;
+                w.pending_damage.clear();
             }
         }
     }

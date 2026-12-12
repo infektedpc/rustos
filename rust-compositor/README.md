@@ -109,7 +109,8 @@ which still does not build here:
 - `wl_shm` v1 — shm buffers (Argb8888 / Xrgb8888 only; any
   other format is a protocol error that kills the client).
 - `wl_seat` v5 — keyboard + pointer, named `seat0`, with a
-  minimal XKB keymap (evdev codes + 8) and repeat info 25/500.
+  minimal XKB keymap (keymap codes are evdev + 8, as XKB
+  requires) and repeat info 25/500.
 - `xdg_wm_base` v3 + `xdg_surface` + `xdg_toplevel` —
   toplevel windows. (Popups are accepted and ignored.)
 
@@ -130,10 +131,19 @@ the background and rects.
 
 **Keyboard focus:** focus follows the topmost mapped window.
 Evdev key events the compositor already reads are forwarded
-to the focused client's `wl_keyboard` as key events (XKB
-code = evdev code + 8, states Pressed/Released/Repeated);
-entering a newly focused client re-sends the currently
-pressed keys. Frame callbacks fire after a successful present.
+to the focused client's `wl_keyboard` as key events carrying
+the raw evdev code, as the protocol specifies (states
+Pressed/Released/Repeated; clients add 8 themselves for XKB
+keymap lookup); entering a newly focused client re-sends the
+currently pressed keys, also as evdev codes. Frame callbacks
+fire after a successful present.
+
+**Damage:** honored, as KWin honors it. On a commit to an
+already-mapped window, only the damaged regions of the new
+buffer replace the stored pixels; a commit with no damage
+repaints nothing. A first map or a size change takes the
+whole buffer. Deliberately strict, so our own clients cannot
+skip damage here and look frozen on a real compositor.
 
 **Pointer:** the input reader parses `EV_REL` (relative
 motion, wheel) and `EV_ABS` (absolute position) plus the

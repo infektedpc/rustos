@@ -135,9 +135,11 @@ fn shift_page(writer: &OwnedFd, code: u16) {
     rustix::io::write(writer, &key_bytes(42, 0)).unwrap();
 }
 
-/// A wheel step: EV_REL REL_WHEEL (code 8). Negative is wheel
-/// up (toward older output), positive is wheel down (toward
-/// the live bottom).
+/// A wheel step: EV_REL REL_WHEEL (code 8). Positive is wheel
+/// up (toward older output), negative is wheel down (toward
+/// the live bottom) — the evdev convention. The compositor
+/// negates it into the wl_pointer axis convention (positive
+/// scrolling down) on the wire.
 fn wheel(writer: &OwnedFd, steps: i32) {
     rustix::io::write(writer, &event_bytes(2, 8, steps)).unwrap();
 }
@@ -631,7 +633,7 @@ fn terminal_scrollback_wheel_scrolls() {
     // up 12 steps — 36 lines, past the 33 lines of scrollback,
     // so the view lands at the oldest lines.
     pointer_motion(&input_writer);
-    wheel(&input_writer, -12);
+    wheel(&input_writer, 12);
     let at_top = step_until(&mut comp, Duration::from_secs(5), |c| {
         last_frame_pixels(c)
             .map(|px| row0_is_line1(&px) && thumb_at_top(&px))
@@ -643,7 +645,7 @@ fn terminal_scrollback_wheel_scrolls() {
     );
 
     // Wheel down 12 steps returns to the live bottom.
-    wheel(&input_writer, 12);
+    wheel(&input_writer, -12);
     let back = step_until(&mut comp, Duration::from_secs(5), |c| {
         last_frame_pixels(c)
             .map(|px| row0_is_line34(&px) && thumb_at_bottom(&px))

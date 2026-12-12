@@ -31,10 +31,20 @@ uppercase-only on purpose (lowercase folds to uppercase, so
 `notes.txt` renders as `NOTES.TXT`); a real font stack is a
 later piece.
 
-The header shows the current path (truncated from the left
-when it is too long, so the deepest directory stays visible).
-Each row is a type marker — `[D]` directory (blue), `[F]`
-file, `[L]` symlink (purple), `[-]` other — the name, and
+The header has Back / Forward / Up buttons on the left
+(drawn triangle glyphs), the current path in the middle
+(truncated from the left when it is too long, so the deepest
+directory stays visible), and a Delete button on the right
+(`DEL` on narrow windows). Buttons have honest disabled
+states — dimmed, and clicking one does nothing: Back and
+Forward follow the history stacks, Up disables at `/`, and
+Delete disables when nothing is checked. Enabled buttons
+highlight on hover (Pluto blue; purple for Delete).
+Each row is a checkbox (purple fill with a white check when
+the entry is multi-selected — distinct from the blue cursor
+row; a checked entry's name is also purple when it is not
+the cursor row), a type marker — `[D]` directory (blue),
+`[F]` file, `[L]` symlink (purple), `[-]` other — the name, and
 the size right-aligned for files (`512 B`, `1.5 KB`, `2 MB`;
 binary units). A symlink to a directory sorts with the
 directories but keeps its `[L]` marker. Hidden entries (name
@@ -56,8 +66,13 @@ shows the scroll offset. With no overflow there is no bar.
 | Home / End | Jump to the first / last entry |
 | Enter / Right | Open the selected entry (see below) |
 | Backspace / Left | Go to the parent directory (repeats on hold) |
+| Alt+Left / Alt+Right | Back / Forward in navigation history |
+| Space | Check / uncheck the cursor row (multi-select) |
+| Shift+Up / Shift+Down | Extend the checked selection |
+| Ctrl+A | Check every visible entry |
+| Delete | Delete the checked entries (confirmation first) |
 | `.` | Toggle hidden files |
-| Esc | Quit |
+| Esc | Quit (or cancel the delete confirmation) |
 
 Up/Down **clamp** rather than wrap — a deliberate difference
 from the launcher, whose short service list wraps: one extra
@@ -76,6 +91,36 @@ app; when one exists, Enter on a file is where it will hook
 in. A broken symlink says `BROKEN SYMLINK` instead of
 pretending to have a size.
 
+**History** is browser-style: navigating into a directory
+or to the parent pushes the directory you left onto the
+back stack and clears the forward stack; Back/Forward (the
+header buttons, Alt+Left/Right, or the mouse side buttons)
+walk the stacks, selecting the directory you came from when
+you land in its parent. A history entry that has vanished
+reports an error, stays put, and is discarded so the next
+Back reaches the entry behind it.
+
+**Multi-select and delete.** Space checks the cursor row,
+Shift+Up/Down extends the checked set, Ctrl+A checks
+everything visible; the footer shows the checked count.
+The checked set belongs to the current directory and clears
+on every navigation (toggling hidden files prunes checks
+that are no longer visible), so a stale selection can never
+delete files somewhere you have left. The Delete button
+(or Delete key) opens a confirmation listing what will be
+deleted — count, names (first six, then "AND N MORE"), and
+the warning that deletion is **permanent; there is no
+trash** in this slice. Enter/Y or the panel's Delete button
+confirms; Esc/N or Cancel cancels and keeps the checks.
+Nothing is deleted before that confirm. Files and symlinks
+unlink (a symlink's target is never touched); empty
+directories delete; **non-empty directories are refused**
+in this slice — the confirmation names them up front
+("NOT EMPTY - WILL NOT DELETE") and recursive delete does
+not exist yet. Partial failures are reported item by item
+in the status line (`DELETED 2, FAILED 1: NAME - REASON`),
+never silently skipped, and failed items stay checked.
+
 **Errors never crash.** A directory that cannot be read
 (permission denied, or vanished since the listing) leaves
 the browser where it was, with the reason in the status
@@ -85,7 +130,11 @@ still listed (marker `[-]`).
 
 ## Pointer
 
-- **Hover** over a row selects it (without opening).
+- **Header buttons** — Back / Forward / Up / Delete are
+  clickable; disabled ones are dimmed and inert. The mouse
+  **side buttons** go Back / Forward too.
+- **Hover** over a row selects it (without opening); hover
+  over a button highlights it.
 - **Single click** (left button) selects the row.
 - **Double-click** — two left presses on the same row within
   400 ms — opens it, the same as Enter.
@@ -125,5 +174,6 @@ and recreates them at the new size.
 ## What is NOT in this slice
 
 Opening files (waits for an editor app), create / rename /
-delete / copy / move, multi-select, sorting options, icons,
-thumbnails, a path text-entry, search, or tabs.
+copy / move, recursive delete (non-empty directories are
+refused for now), a trash/recycle bin, sorting options,
+icons, thumbnails, a path text-entry, search, or tabs.

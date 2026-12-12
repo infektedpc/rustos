@@ -10,13 +10,22 @@
 //! hold), Enter/Right opens the selected entry (a directory
 //! navigates; a file shows its info in the status line — there
 //! is no editor app yet), Backspace/Left goes to the parent,
-//! Home/End jump to the first/last entry, PageUp/PageDown move
-//! by a screenful, `.` toggles hidden files, Esc quits.
-//! Pointer: hover over a row selects it, a left click selects,
-//! a double-click (two presses on the same row within 400 ms)
-//! opens it, the wheel scrolls the list 3 rows per step
-//! without moving the selection, and leaving the window clears
-//! the hover.
+//! Alt+Left/Right walk the back/forward history, Home/End jump
+//! to the first/last entry, PageUp/PageDown move by a
+//! screenful, Space checks/unchecks the cursor row for
+//! multi-select (Shift+Up/Down extends, Ctrl+A checks all),
+//! Delete (key or header button) opens the delete
+//! confirmation, `.` toggles hidden files, Esc quits.
+//! Pointer: the header Back/Forward/Up/Delete buttons are
+//! clickable (dimmed and inert when disabled), hover over a
+//! row selects it, a left click selects, a double-click (two
+//! presses on the same row within 400 ms) opens it, the
+//! mouse side buttons go Back/Forward, the wheel scrolls the
+//! list 3 rows per step without moving the selection, and
+//! leaving the window clears the hover. While the delete
+//! confirmation is up it captures input: Enter/Y or the
+//! Delete button confirms, Esc/N or Cancel cancels, and
+//! nothing is deleted before that confirm.
 //!
 //! The event loop waits on the Wayland socket with no timeout
 //! (no clock to tick). The shm buffer is a single memfd
@@ -43,10 +52,18 @@ use wayland_protocols::xdg::shell::client::{
 };
 
 use crate::model::{Browser, OpenOutcome};
-use crate::ui::{render, row_at, visible_rows};
+use crate::ui::{
+    confirm_button_at, header_button_at, header_button_enabled, render, row_at, visible_rows,
+    ConfirmButton, HeaderButton, Hover,
+};
 
-/// Wayland key codes (evdev code + 8 — the compositor sends
-/// the XKB keycode, which is the evdev code offset by 8).
+/// Internal key codes: XKB keycodes (evdev code + 8). The
+/// `wl_keyboard` key field carries the raw evdev code by
+/// protocol, so the dispatch handler adds 8 at the boundary
+/// and everything past it speaks XKB, like a client feeding
+/// xkbcommon. (Expecting evdev+8 on the wire paired with our
+/// compositor sending it, and every key was dead on KWin,
+/// which sends evdev.)
 pub const KEY_UP: u32 = 111; // evdev KEY_UP 103
 pub const KEY_DOWN: u32 = 116; // evdev KEY_DOWN 108
 pub const KEY_LEFT: u32 = 113; // evdev KEY_LEFT 105
@@ -59,10 +76,36 @@ pub const KEY_END: u32 = 115; // evdev KEY_END 107
 pub const KEY_PAGE_UP: u32 = 112; // evdev KEY_PAGEUP 104
 pub const KEY_PAGE_DOWN: u32 = 117; // evdev KEY_PAGEDOWN 109
 pub const KEY_DOT: u32 = 60; // evdev KEY_DOT 52
+pub const KEY_SPACE: u32 = 65; // evdev KEY_SPACE 57
+pub const KEY_DELETE: u32 = 119; // evdev KEY_DELETE 111
+pub const KEY_A: u32 = 38; // evdev KEY_A 30
+pub const KEY_Y: u32 = 29; // evdev KEY_Y 21
+pub const KEY_N: u32 = 57; // evdev KEY_N 49
+/// Modifier keys, tracked from press/release (and seeded
+/// from the keyboard enter event's held-keys list).
+pub const KEY_LEFTSHIFT: u32 = 50; // evdev 42
+pub const KEY_RIGHTSHIFT: u32 = 62; // evdev 54
+pub const KEY_LEFTCTRL: u32 = 37; // evdev 29
+pub const KEY_RIGHTCTRL: u32 = 105; // evdev 97
+pub const KEY_LEFTALT: u32 = 64; // evdev 56
+pub const KEY_RIGHTALT: u32 = 108; // evdev 100
 
-/// The evdev button code for the left mouse button (the
-/// compositor sends Wayland button codes as evdev codes).
+/// The evdev button code for the left mouse button — the
+/// `wl_pointer` button field is the evdev code by protocol,
+/// no offset, on every compositor.
 pub const BTN_LEFT: u32 = 0x110;
+/// Mouse side buttons: Back / Forward, the browser mapping.
+pub const BTN_SIDE: u32 = 0x113;
+pub const BTN_EXTRA: u32 = 0x114;
+
+// Modifier bits in `FilesState::modifiers`, one per key so
+// releasing left Shift while right Shift is held stays held.
+const MOD_LSHIFT: u8 = 1 << 0;
+const MOD_RSHIFT: u8 = 1 << 1;
+const MOD_LCTRL: u8 = 1 << 2;
+const MOD_RCTRL: u8 = 1 << 3;
+const MOD_LALT: u8 = 1 << 4;
+const MOD_RALT: u8 = 1 << 5;
 
 /// Two left presses on the same row within this window count
 /// as a double-click (and open the entry).
@@ -101,6 +144,10 @@ pub enum FilesEvent {
     Navigated(String),
     /// The status line changed (file info, an error, ...).
     StatusChanged(String),
+    /// The checked (multi-selected) count changed.
+    CheckedChanged(usize),
+    /// The delete confirmation opened (items in the plan).
+    DeleteConfirmation(usize),
     /// The pointer left our surface; the hover is cleared.
     PointerLeft,
     /// The window was resized (new size in px).
@@ -141,6 +188,12 @@ struct FilesState {
     /// Last known pointer position, surface-local. `None` when
     /// the pointer is outside the window (the hover is clear).
     pointer_pos: Option<(f64, f64)>,
+    /// The button under the pointer, for hover rendering.
+    hover: Option<Hover>,
+    /// Held modifiers, one bit per key (see `MOD_*`): tracked
+    /// from press/release, seeded on keyboard enter, cleared
+    /// on leave.
+    modifiers: u8,
     /// The last left press: (entry index, when). A second press
     /// on the same entry within `DOUBLE_CLICK` opens it.
     last_click: Option<(usize, Instant)>,
@@ -177,6 +230,8 @@ impl FilesState {
             keyboard: None,
             pointer: None,
             pointer_pos: None,
+            hover: None,
+            modifiers: 0,
             last_click: None,
             wheel_value: 0.0,
             wheel_steps: 0,
@@ -235,7 +290,7 @@ impl FilesState {
         };
         let (width, height) = self.window_size;
         self.browser.set_viewport(visible_rows(height));
-        let pixels = render(&self.browser, width, height);
+        let pixels = render(&self.browser, width, height, self.hover);
         if self.buffer.is_none() || self.buffer_size != Some((width, height)) {
             // (Re)create the pool + buffer: the first frame, or
             // a resize. Dropping the old proxies destroys them
@@ -297,17 +352,36 @@ impl FilesState {
             }
         }
         surface.attach(Some(buffer), 0, 0);
+        // Damage the whole surface: compositors that honor
+        // damage (KWin) repaint only damaged regions, so a
+        // commit without damage changes nothing on screen —
+        // hover and keyboard changes would look frozen. Our
+        // compositor is strict about this too now.
+        surface.damage(0, 0, width, height);
         surface.commit();
         self.dirty = false;
     }
 
-    /// Hover at surface-local point (`x`, `y`): when the point
-    /// is over a row, move the selection there (without
-    /// opening). No-op when the point is over no row or the row
-    /// is already selected.
-    fn hover_at(&mut self, x: f64, y: f64) {
+    /// Pointer at surface-local point (`x`, `y`): update the
+    /// button hover, and (when no confirmation is capturing
+    /// input) move the row selection there without opening.
+    /// While the delete confirmation is up, only its buttons
+    /// hover — the listing underneath is inert.
+    fn pointer_moved(&mut self, x: f64, y: f64) {
         self.pointer_pos = Some((x, y));
         let (w, h) = self.window_size;
+        let hover = if self.browser.pending_delete().is_some() {
+            confirm_button_at(&self.browser, x as i32, y as i32, w, h).map(Hover::Confirm)
+        } else {
+            header_button_at(x as i32, y as i32, w).map(Hover::Header)
+        };
+        if hover != self.hover {
+            self.hover = hover;
+            self.dirty = true;
+        }
+        if self.browser.pending_delete().is_some() {
+            return;
+        }
         let Some(row) = row_at(&self.browser, x as i32, y as i32, w, h) else {
             return;
         };
@@ -325,6 +399,7 @@ impl FilesState {
                 self.last_click = None;
                 self.emit(FilesEvent::Navigated(path.display().to_string()));
                 self.emit(FilesEvent::SelectionChanged(self.browser.selected));
+                self.emit(FilesEvent::CheckedChanged(0));
             }
             OpenOutcome::Info(_) | OpenOutcome::Error(_) | OpenOutcome::Empty => {
                 self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
@@ -340,12 +415,121 @@ impl FilesState {
             Some(path) => {
                 self.emit(FilesEvent::Navigated(path.display().to_string()));
                 self.emit(FilesEvent::SelectionChanged(self.browser.selected));
+                self.emit(FilesEvent::CheckedChanged(0));
             }
             None => {
                 self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
             }
         }
         self.dirty = true;
+    }
+
+    /// Go Back in history — Alt+Left, Back button, mouse
+    /// side button. A dead entry errors in the status line
+    /// and stays put (the model discards it).
+    fn go_back(&mut self) {
+        self.last_click = None;
+        match self.browser.go_back() {
+            Some(path) => {
+                self.emit(FilesEvent::Navigated(path.display().to_string()));
+                self.emit(FilesEvent::SelectionChanged(self.browser.selected));
+                self.emit(FilesEvent::CheckedChanged(0));
+            }
+            None => {
+                if !self.browser.status.is_empty() {
+                    self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Go Forward in history — Alt+Right, Forward button,
+    /// mouse extra button.
+    fn go_forward(&mut self) {
+        self.last_click = None;
+        match self.browser.go_forward() {
+            Some(path) => {
+                self.emit(FilesEvent::Navigated(path.display().to_string()));
+                self.emit(FilesEvent::SelectionChanged(self.browser.selected));
+                self.emit(FilesEvent::CheckedChanged(0));
+            }
+            None => {
+                if !self.browser.status.is_empty() {
+                    self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Open the delete confirmation for the checked items —
+    /// Delete key or header button. Nothing is deleted yet.
+    fn begin_delete(&mut self) {
+        self.last_click = None;
+        if self.browser.begin_delete() {
+            let n = self
+                .browser
+                .pending_delete()
+                .map(|p| p.items.len())
+                .unwrap_or(0);
+            self.emit(FilesEvent::DeleteConfirmation(n));
+        } else {
+            self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
+        }
+        self.dirty = true;
+    }
+
+    /// Confirm the pending deletion — Enter/Y or the panel's
+    /// Delete button. Reports the item-by-item summary.
+    fn confirm_delete(&mut self) {
+        self.last_click = None;
+        if self.browser.confirm_delete().is_some() {
+            self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
+            self.emit(FilesEvent::CheckedChanged(self.browser.checked_count()));
+            self.emit(FilesEvent::SelectionChanged(self.browser.selected));
+        }
+        self.dirty = true;
+    }
+
+    /// Cancel the pending deletion — Esc/N or the Cancel
+    /// button. Nothing deleted, checks kept.
+    fn cancel_delete(&mut self) {
+        self.browser.cancel_delete();
+        self.emit(FilesEvent::StatusChanged(self.browser.status.clone()));
+        self.dirty = true;
+    }
+
+    fn shift_held(&self) -> bool {
+        self.modifiers & (MOD_LSHIFT | MOD_RSHIFT) != 0
+    }
+
+    fn ctrl_held(&self) -> bool {
+        self.modifiers & (MOD_LCTRL | MOD_RCTRL) != 0
+    }
+
+    fn alt_held(&self) -> bool {
+        self.modifiers & (MOD_LALT | MOD_RALT) != 0
+    }
+
+    /// Track a modifier key press/release. Returns true when
+    /// `key` (internal XKB code) is a modifier.
+    fn track_modifier(&mut self, key: u32, down: bool) -> bool {
+        let bit = match key {
+            KEY_LEFTSHIFT => MOD_LSHIFT,
+            KEY_RIGHTSHIFT => MOD_RSHIFT,
+            KEY_LEFTCTRL => MOD_LCTRL,
+            KEY_RIGHTCTRL => MOD_RCTRL,
+            KEY_LEFTALT => MOD_LALT,
+            KEY_RIGHTALT => MOD_RALT,
+            _ => return false,
+        };
+        if down {
+            self.modifiers |= bit;
+        } else {
+            self.modifiers &= !bit;
+        }
+        true
     }
 
     /// Apply the wheel input accumulated since the last
@@ -357,6 +541,13 @@ impl FilesState {
     /// sends axis events without frames would never scroll
     /// here — documented, not papered over.
     fn apply_wheel(&mut self) {
+        if self.browser.pending_delete().is_some() {
+            // The confirmation captures input; the listing
+            // underneath does not scroll.
+            self.wheel_steps = 0;
+            self.wheel_value = 0.0;
+            return;
+        }
         let steps = if self.wheel_steps != 0 {
             let steps = std::mem::replace(&mut self.wheel_steps, 0);
             self.wheel_value = 0.0;
@@ -487,15 +678,23 @@ impl Dispatch<wl_seat::WlSeat, ()> for FilesState {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_seat::Event::Capabilities {
-            capabilities: wayland_client::WEnum::Value(caps),
-        } = event
-        {
-            if caps.contains(wl_seat::Capability::Keyboard) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            // Match on the raw bits: a capability bit this
+            // client's generated enum does not know parses as
+            // WEnum::Unknown, and that must not cost us the
+            // keyboard and pointer we do understand. Objects
+            // are created once — capabilities can be re-sent,
+            // and a second get_keyboard/get_pointer would leave
+            // duplicate objects behind.
+            let caps = match capabilities {
+                wayland_client::WEnum::Value(caps) => caps,
+                wayland_client::WEnum::Unknown(raw) => wl_seat::Capability::from_bits_truncate(raw),
+            };
+            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
                 let keyboard = state.seat.as_ref().unwrap().get_keyboard(qh, ());
                 state.keyboard = Some(keyboard);
             }
-            if caps.contains(wl_seat::Capability::Pointer) {
+            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
                 let pointer = state.seat.as_ref().unwrap().get_pointer(qh, ());
                 state.pointer = Some(pointer);
             }
@@ -518,17 +717,20 @@ impl Dispatch<wl_pointer::WlPointer, ()> for FilesState {
                 surface_y,
                 ..
             } => {
-                state.hover_at(surface_x, surface_y);
+                state.pointer_moved(surface_x, surface_y);
             }
             wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
                 ..
             } => {
-                state.hover_at(surface_x, surface_y);
+                state.pointer_moved(surface_x, surface_y);
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_pos = None;
+                if state.hover.take().is_some() {
+                    state.dirty = true;
+                }
                 state.emit(FilesEvent::PointerLeft);
             }
             wl_pointer::Event::Button {
@@ -536,21 +738,57 @@ impl Dispatch<wl_pointer::WlPointer, ()> for FilesState {
                 state: pressed,
                 ..
             } => {
-                // Left-button press on a row: select it. A
-                // second press on the same row within
-                // DOUBLE_CLICK opens it, the same as Enter.
-                // Other buttons and the release do nothing.
                 let is_press = matches!(
                     pressed,
                     wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed)
                 );
-                if !is_press || button != BTN_LEFT {
+                if !is_press {
+                    return;
+                }
+                // Mouse side buttons: Back / Forward. Inert
+                // while the delete confirmation captures input.
+                if button == BTN_SIDE || button == BTN_EXTRA {
+                    if state.browser.pending_delete().is_none() {
+                        if button == BTN_SIDE {
+                            state.go_back();
+                        } else {
+                            state.go_forward();
+                        }
+                    }
+                    return;
+                }
+                if button != BTN_LEFT {
                     return;
                 }
                 let Some((x, y)) = state.pointer_pos else {
                     return;
                 };
                 let (w, h) = state.window_size;
+                // Confirmation up: only its buttons respond.
+                if state.browser.pending_delete().is_some() {
+                    match confirm_button_at(&state.browser, x as i32, y as i32, w, h) {
+                        Some(ConfirmButton::Confirm) => state.confirm_delete(),
+                        Some(ConfirmButton::Cancel) => state.cancel_delete(),
+                        None => {}
+                    }
+                    return;
+                }
+                // Header buttons: enabled ones act, disabled
+                // ones honestly do nothing.
+                if let Some(button) = header_button_at(x as i32, y as i32, w) {
+                    if header_button_enabled(&state.browser, button) {
+                        match button {
+                            HeaderButton::Back => state.go_back(),
+                            HeaderButton::Forward => state.go_forward(),
+                            HeaderButton::Up => state.go_parent(),
+                            HeaderButton::Delete => state.begin_delete(),
+                        }
+                    }
+                    return;
+                }
+                // Left-button press on a row: select it. A
+                // second press on the same row within
+                // DOUBLE_CLICK opens it, the same as Enter.
                 let Some(row) = row_at(&state.browser, x as i32, y as i32, w, h) else {
                     return;
                 };
@@ -606,12 +844,21 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for FilesState {
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { .. } => {
+            wl_keyboard::Event::Enter { keys, .. } => {
                 state.focused = true;
+                // Seed modifiers from the keys held when focus
+                // arrived (little-endian u32 evdev codes; +8
+                // converts to internal XKB codes).
+                state.modifiers = 0;
+                for chunk in keys.as_chunks::<4>().0 {
+                    let key = u32::from_le_bytes(*chunk) + 8;
+                    state.track_modifier(key, true);
+                }
                 state.emit(FilesEvent::Entered);
             }
             wl_keyboard::Event::Leave { .. } => {
                 state.focused = false;
+                state.modifiers = 0;
                 state.emit(FilesEvent::Left);
             }
             wl_keyboard::Event::Key {
@@ -619,6 +866,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for FilesState {
                 state: key_state,
                 ..
             } => {
+                // Wire code is evdev; internal codes are XKB.
+                let key = key + 8;
                 let pressed = matches!(
                     key_state,
                     wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed)
@@ -627,13 +876,63 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for FilesState {
                     key_state,
                     wayland_client::WEnum::Value(wl_keyboard::KeyState::Repeated)
                 );
+                // Modifiers track press and release; they are
+                // never actions by themselves.
+                if state.track_modifier(key, pressed || repeated) {
+                    return;
+                }
                 if !pressed && !repeated {
+                    return;
+                }
+                // The delete confirmation captures the
+                // keyboard: Enter/Y confirms, Esc/N cancels,
+                // everything else is ignored until it closes.
+                if state.browser.pending_delete().is_some() {
+                    if pressed {
+                        match key {
+                            KEY_ENTER | KEY_Y => state.confirm_delete(),
+                            KEY_ESC | KEY_N => state.cancel_delete(),
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                // Alt+Left/Right: history Back/Forward (plain
+                // Left/Right keep parent/open below). Other
+                // Alt combos do nothing.
+                if state.alt_held() {
+                    match key {
+                        KEY_LEFT => state.go_back(),
+                        KEY_RIGHT => state.go_forward(),
+                        _ => {}
+                    }
+                    return;
+                }
+                // Ctrl+A checks everything visible; other
+                // Ctrl combos do nothing.
+                if state.ctrl_held() {
+                    if key == KEY_A && pressed {
+                        state.browser.check_all();
+                        state.dirty = true;
+                        state.emit(FilesEvent::CheckedChanged(state.browser.checked_count()));
+                    }
+                    return;
+                }
+                // Shift+Up/Down extends the checked selection.
+                if state.shift_held() && (key == KEY_UP || key == KEY_DOWN) {
+                    let delta = if key == KEY_UP { -1 } else { 1 };
+                    state.browser.extend_checked(delta);
+                    state.dirty = true;
+                    state.emit(FilesEvent::SelectionChanged(state.browser.selected));
+                    state.emit(FilesEvent::CheckedChanged(state.browser.checked_count()));
                     return;
                 }
                 // Movement keys repeat on hold (the compositor
                 // sends Repeated); action keys (Enter, Esc, `.`,
-                // Home, End) fire once per press, so holding
-                // Enter cannot tunnel through directories.
+                // Space, Delete, Home, End) fire once per
+                // press, so holding Enter cannot tunnel through
+                // directories and holding Space cannot flicker
+                // a check.
                 match key {
                     KEY_UP => {
                         state.browser.move_up();
@@ -663,6 +962,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for FilesState {
                     KEY_ENTER | KEY_RIGHT if pressed => {
                         state.open_selected();
                     }
+                    KEY_SPACE if pressed => {
+                        let n = state.browser.toggle_checked();
+                        state.dirty = true;
+                        state.emit(FilesEvent::CheckedChanged(n));
+                    }
+                    KEY_DELETE if pressed => {
+                        state.begin_delete();
+                    }
                     KEY_HOME if pressed => {
                         state.browser.select_first();
                         state.dirty = true;
@@ -678,6 +985,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for FilesState {
                         state.dirty = true;
                         state.emit(FilesEvent::StatusChanged(state.browser.status.clone()));
                         state.emit(FilesEvent::SelectionChanged(state.browser.selected));
+                        state.emit(FilesEvent::CheckedChanged(state.browser.checked_count()));
                     }
                     KEY_ESC if pressed => {
                         state.quit = true;

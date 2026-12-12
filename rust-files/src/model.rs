@@ -23,7 +23,30 @@
 //! - A start directory that does not exist (or is not a
 //!   directory, or cannot be read) falls back to `/` with a
 //!   status note saying so.
+//! - Browser-style history: navigating (into a directory, or
+//!   to the parent) pushes the directory left behind onto the
+//!   back stack and clears the forward stack. Back/Forward
+//!   walk the stacks. A history entry that has vanished (or
+//!   become unreadable) reports an error, stays put, and is
+//!   discarded so the next Back can reach the entry behind
+//!   it — the rest of both stacks is untouched.
+//! - Multi-select: entries can be *checked* (Space /
+//!   Shift+arrows / Ctrl+A in the client) independently of
+//!   the cursor row. The checked set holds names in the
+//!   current directory only and is cleared on every
+//!   successful navigation, so a stale selection can never
+//!   delete files in a directory the user has left. Toggling
+//!   hidden files prunes checks that are no longer visible.
+//! - Deletion is two-step and permanent (no trash in this
+//!   slice): `begin_delete` snapshots a plan for the
+//!   confirmation UI, `confirm_delete` executes it.
+//!   Files and symlinks unlink (a symlink's target is never
+//!   touched); empty directories delete; **non-empty
+//!   directories are refused** in this slice — the plan says
+//!   so up front and the report repeats it. Partial failures
+//!   are reported item by item, never silently skipped.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -83,6 +106,58 @@ pub enum OpenOutcome {
     /// The entry could not be opened; the browser stayed put
     /// and the reason is in the status line.
     Error(String),
+}
+
+/// One item in a delete plan: a checked entry, snapshotted
+/// when the confirmation was opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteItem {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: EntryKind,
+    /// Why this item will NOT be deleted (a non-empty
+    /// directory, in this slice), when that is already known
+    /// at plan time. `None` means deletion will be attempted.
+    pub refusal: Option<String>,
+}
+
+/// A pending deletion awaiting confirmation. The UI lists
+/// these items; nothing is removed until `confirm_delete`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletePlan {
+    pub items: Vec<DeleteItem>,
+}
+
+impl DeletePlan {
+    /// How many items deletion will actually be attempted on
+    /// (the rest are refused up front).
+    pub fn attempt_count(&self) -> usize {
+        self.items.iter().filter(|i| i.refusal.is_none()).count()
+    }
+}
+
+/// The outcome of a confirmed deletion, item by item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteReport {
+    /// Names actually deleted.
+    pub deleted: Vec<String>,
+    /// (name, reason) for everything that remains.
+    pub failed: Vec<(String, String)>,
+}
+
+impl DeleteReport {
+    /// The status-line summary: `DELETED 3 ITEMS`, or
+    /// `DELETED 2, FAILED 1: NAME - REASON` naming the first
+    /// failure (the full list is in `failed`).
+    pub fn summary(&self) -> String {
+        match (self.deleted.len(), self.failed.len()) {
+            (n, 0) => format!("DELETED {n} ITEM{}", if n == 1 { "" } else { "S" }),
+            (n, f) => {
+                let (name, reason) = &self.failed[0];
+                format!("DELETED {n}, FAILED {f}: {name} - {reason}")
+            }
+        }
+    }
 }
 
 /// Human-readable size: `512 B`, `1.5 KB`, `2 MB`, … Binary
@@ -199,10 +274,12 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> std::io::Result<Vec<Entry>> {
 }
 
 /// The browser: current directory, its listing, the selection,
-/// the scroll offset (first visible entry), and the status
-/// line. `viewport` is how many rows the window shows; the
-/// client updates it on resize, and every selection move keeps
-/// the selection inside the visible window.
+/// the scroll offset (first visible entry), the status line,
+/// the back/forward history stacks, the checked
+/// (multi-selected) entry names, and any pending delete plan.
+/// `viewport` is how many rows the window shows; the client
+/// updates it on resize, and every selection move keeps the
+/// selection inside the visible window.
 pub struct Browser {
     pub cwd: PathBuf,
     pub entries: Vec<Entry>,
@@ -211,7 +288,20 @@ pub struct Browser {
     pub show_hidden: bool,
     pub status: String,
     viewport: usize,
+    /// Directories Back would return to (last = next Back).
+    back_stack: Vec<PathBuf>,
+    /// Directories Forward would return to (last = next).
+    forward_stack: Vec<PathBuf>,
+    /// Checked entry names in `cwd` (multi-select). Cleared
+    /// on every successful navigation.
+    checked: HashSet<String>,
+    /// A deletion awaiting confirmation, if any.
+    pending_delete: Option<DeletePlan>,
 }
+
+/// History stacks are capped so a long session cannot grow
+/// them without bound; the oldest entries drop off.
+const HISTORY_CAP: usize = 100;
 
 impl Browser {
     /// Open at `start`. A start that does not exist, is not a
@@ -227,6 +317,10 @@ impl Browser {
             show_hidden: false,
             status: String::new(),
             viewport: 10,
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+            checked: HashSet::new(),
+            pending_delete: None,
         };
         match browser.load(start) {
             Ok(()) => browser,
@@ -365,6 +459,11 @@ impl Browser {
         match list_dir(&self.cwd, self.show_hidden) {
             Ok(entries) => {
                 self.entries = entries;
+                // Checks on entries no longer visible (hidden
+                // files just toggled off) are pruned: Delete
+                // must never act on something not on screen.
+                let visible: HashSet<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
+                self.checked.retain(|name| visible.contains(name.as_str()));
                 self.selected = keep
                     .and_then(|name| self.entries.iter().position(|e| e.name == name))
                     .unwrap_or(0);
@@ -393,8 +492,10 @@ impl Browser {
             return OpenOutcome::Empty;
         };
         if entry.is_dir {
+            let from = self.cwd.clone();
             match self.load(&entry.path) {
                 Ok(()) => {
+                    self.record_navigation(from);
                     self.set_status(String::new());
                     OpenOutcome::Navigated(self.cwd.clone())
                 }
@@ -424,8 +525,10 @@ impl Browser {
             .cwd
             .file_name()
             .map(|n| n.to_string_lossy().into_owned());
+        let from = self.cwd.clone();
         match self.load(&parent) {
             Ok(()) => {
+                self.record_navigation(from);
                 if let Some(name) = came_from {
                     if let Some(i) = self.entries.iter().position(|e| e.name == name) {
                         self.selected = i;
@@ -440,6 +543,274 @@ impl Browser {
                 None
             }
         }
+    }
+
+    // -- history ------------------------------------------------
+
+    /// Record a fresh navigation away from `from`: it becomes
+    /// the next Back target, the forward stack clears
+    /// (browser rules), and the checked set clears — checks
+    /// belong to the directory they were made in. Any pending
+    /// delete plan is dropped with them.
+    fn record_navigation(&mut self, from: PathBuf) {
+        if from != self.cwd {
+            self.back_stack.push(from);
+            if self.back_stack.len() > HISTORY_CAP {
+                self.back_stack.remove(0);
+            }
+        }
+        self.forward_stack.clear();
+        self.checked.clear();
+        self.pending_delete = None;
+    }
+
+    pub fn can_back(&self) -> bool {
+        !self.back_stack.is_empty()
+    }
+
+    pub fn can_forward(&self) -> bool {
+        !self.forward_stack.is_empty()
+    }
+
+    pub fn can_up(&self) -> bool {
+        self.cwd.parent().is_some()
+    }
+
+    /// Go Back to the previous directory. The directory left
+    /// behind becomes the next Forward target. Landing in the
+    /// parent of where we were selects the directory we came
+    /// from (the `go_parent` consistency rule). A target that
+    /// has vanished or become unreadable reports an error,
+    /// stays put, and is discarded so the next Back reaches
+    /// the entry behind it; the rest of both stacks and the
+    /// checked set are untouched. Returns the new path when
+    /// it moved.
+    pub fn go_back(&mut self) -> Option<PathBuf> {
+        self.walk_history(true)
+    }
+
+    /// Go Forward again after a Back. Same rules as
+    /// `go_back`, mirrored.
+    pub fn go_forward(&mut self) -> Option<PathBuf> {
+        self.walk_history(false)
+    }
+
+    fn walk_history(&mut self, back: bool) -> Option<PathBuf> {
+        let target = if back {
+            self.back_stack.last().cloned()?
+        } else {
+            self.forward_stack.last().cloned()?
+        };
+        let from = self.cwd.clone();
+        match self.load(&target) {
+            Ok(()) => {
+                if back {
+                    self.back_stack.pop();
+                    self.forward_stack.push(from.clone());
+                } else {
+                    self.forward_stack.pop();
+                    self.back_stack.push(from.clone());
+                }
+                self.checked.clear();
+                self.pending_delete = None;
+                // Landed in the parent of where we were:
+                // select the directory we came from.
+                if from.parent() == Some(self.cwd.as_path()) {
+                    if let Some(name) = from.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                        if let Some(i) = self.entries.iter().position(|e| e.name == name) {
+                            self.selected = i;
+                            self.ensure_visible();
+                        }
+                    }
+                }
+                self.set_status(String::new());
+                Some(self.cwd.clone())
+            }
+            Err(e) => {
+                // Discard the dead entry; everything else —
+                // current directory, listing, checks, the
+                // other stack — stays exactly as it was.
+                if back {
+                    self.back_stack.pop();
+                } else {
+                    self.forward_stack.pop();
+                }
+                self.set_status(format!("CANNOT OPEN {e}"));
+                None
+            }
+        }
+    }
+
+    // -- multi-select -------------------------------------------
+
+    /// Is `name` checked (multi-selected) in this directory?
+    pub fn is_checked(&self, name: &str) -> bool {
+        self.checked.contains(name)
+    }
+
+    pub fn checked_count(&self) -> usize {
+        self.checked.len()
+    }
+
+    /// Toggle the check on the cursor row (Space). Returns
+    /// the new checked count.
+    pub fn toggle_checked(&mut self) -> usize {
+        if let Some(entry) = self.selected_entry() {
+            let name = entry.name.clone();
+            if !self.checked.remove(&name) {
+                self.checked.insert(name);
+            }
+        }
+        self.checked.len()
+    }
+
+    /// Check the cursor row, move by `delta`, and check the
+    /// row landed on (Shift+Up/Down extends the selection).
+    /// Clamps like plain movement; at the boundary the
+    /// current row is still checked.
+    pub fn extend_checked(&mut self, delta: i32) {
+        if let Some(entry) = self.selected_entry() {
+            self.checked.insert(entry.name.clone());
+        }
+        self.move_by(delta);
+        if let Some(entry) = self.selected_entry() {
+            self.checked.insert(entry.name.clone());
+        }
+    }
+
+    /// Check every visible entry (Ctrl+A).
+    pub fn check_all(&mut self) {
+        self.checked = self.entries.iter().map(|e| e.name.clone()).collect();
+    }
+
+    pub fn clear_checked(&mut self) {
+        self.checked.clear();
+    }
+
+    // -- deletion -----------------------------------------------
+
+    /// The pending delete plan awaiting confirmation, if any.
+    pub fn pending_delete(&self) -> Option<&DeletePlan> {
+        self.pending_delete.as_ref()
+    }
+
+    /// Snapshot the checked entries into a delete plan for
+    /// the confirmation UI. Nothing is deleted yet. Returns
+    /// false (with a status note) when nothing is checked.
+    /// Items are listed in listing order; non-empty real
+    /// directories carry their refusal up front so the
+    /// confirmation can say so before Joel commits.
+    pub fn begin_delete(&mut self) -> bool {
+        if self.checked.is_empty() {
+            self.set_status("NOTHING SELECTED TO DELETE");
+            return false;
+        }
+        let items = self
+            .entries
+            .iter()
+            .filter(|e| self.checked.contains(&e.name))
+            .map(|e| {
+                let refusal = if e.kind == EntryKind::Dir && dir_is_nonempty(&e.path) {
+                    Some("NOT EMPTY - WILL NOT DELETE".to_string())
+                } else {
+                    None
+                };
+                DeleteItem {
+                    name: e.name.clone(),
+                    path: e.path.clone(),
+                    kind: e.kind,
+                    refusal,
+                }
+            })
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            // Checked names no longer in the listing (pruned
+            // by a refresh): nothing honest to confirm.
+            self.checked.clear();
+            self.set_status("NOTHING SELECTED TO DELETE");
+            return false;
+        }
+        self.pending_delete = Some(DeletePlan { items });
+        true
+    }
+
+    /// Cancel the pending deletion. Nothing is deleted and
+    /// the checked set is kept, so Joel can adjust it.
+    pub fn cancel_delete(&mut self) {
+        if self.pending_delete.take().is_some() {
+            self.set_status("DELETE CANCELLED");
+        }
+    }
+
+    /// Execute the pending plan. Files and symlinks unlink
+    /// (a symlink's target is never touched); empty real
+    /// directories remove; non-empty directories are refused
+    /// (re-checked at execution time, not just plan time).
+    /// Every item's outcome is reported — partial failures
+    /// name exactly what remains and why. Afterwards the
+    /// listing refreshes, deleted names leave the checked
+    /// set, failed names stay checked, and the cursor clamps
+    /// into the refreshed listing.
+    pub fn confirm_delete(&mut self) -> Option<DeleteReport> {
+        let plan = self.pending_delete.take()?;
+        let mut report = DeleteReport {
+            deleted: Vec::new(),
+            failed: Vec::new(),
+        };
+        for item in &plan.items {
+            match delete_one(item) {
+                Ok(()) => report.deleted.push(item.name.clone()),
+                Err(reason) => report.failed.push((item.name.clone(), reason)),
+            }
+        }
+        // Refresh the listing in place (not `load`: the
+        // cursor and the surviving checks carry over).
+        match list_dir(&self.cwd, self.show_hidden) {
+            Ok(entries) => {
+                self.entries = entries;
+                let visible: HashSet<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
+                self.checked.retain(|name| visible.contains(name.as_str()));
+                if self.entries.is_empty() {
+                    self.selected = 0;
+                    self.scroll = 0;
+                } else {
+                    self.selected = self.selected.min(self.entries.len() - 1);
+                    self.ensure_visible();
+                }
+            }
+            Err(e) => {
+                self.set_status(format!("{} - AND RE-READ FAILED: {e}", report.summary()));
+                return Some(report);
+            }
+        }
+        self.set_status(report.summary());
+        Some(report)
+    }
+}
+
+/// Is `path` a directory with anything inside it? An
+/// unreadable directory counts as non-empty: refusing is the
+/// safe answer when we cannot prove it is empty.
+fn dir_is_nonempty(path: &Path) -> bool {
+    match std::fs::read_dir(path) {
+        Ok(mut it) => it.next().is_some(),
+        Err(_) => true,
+    }
+}
+
+/// Delete one planned item. The kind is re-derived from the
+/// filesystem at execution time (the plan is a snapshot; the
+/// directory may have changed under the confirmation):
+/// symlinks and files unlink, real directories remove only
+/// when empty.
+fn delete_one(item: &DeleteItem) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(&item.path).map_err(|e| format!("{e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        std::fs::remove_file(&item.path).map_err(|e| format!("{e}"))
+    } else if dir_is_nonempty(&item.path) {
+        Err("NOT EMPTY - REFUSED".to_string())
+    } else {
+        std::fs::remove_dir(&item.path).map_err(|e| format!("{e}"))
     }
 }
 
@@ -747,5 +1118,222 @@ mod tests {
         // 2026-12-12 01:19:00 UTC.
         let t = epoch + std::time::Duration::from_secs(1_797_038_340);
         assert_eq!(format_time_utc(t).unwrap(), "2026-12-12 01:19");
+    }
+
+    #[test]
+    fn history_back_forward_round_trip() {
+        let t = TempDir::new("hist");
+        let a = t.dir("a");
+        std::fs::create_dir_all(a.join("b")).unwrap();
+        let root = std::fs::canonicalize(&t.0).unwrap();
+        let a = std::fs::canonicalize(&a).unwrap();
+        let b = std::fs::canonicalize(a.join("b")).unwrap();
+        let mut br = Browser::new(&t.0);
+        assert!(!br.can_back() && !br.can_forward() && br.can_up());
+        // root -> a -> b.
+        assert_eq!(br.selected_entry().unwrap().name, "a");
+        assert!(matches!(br.open_selected(), OpenOutcome::Navigated(_)));
+        assert_eq!(br.cwd, a);
+        assert!(br.can_back() && !br.can_forward());
+        assert!(matches!(br.open_selected(), OpenOutcome::Navigated(_)));
+        assert_eq!(br.cwd, b);
+        // Back to a: the directory we came from (b) is selected.
+        assert_eq!(br.go_back(), Some(a.clone()));
+        assert_eq!(br.selected_entry().unwrap().name, "b");
+        assert!(br.can_back() && br.can_forward());
+        // Back to root, selecting a.
+        assert_eq!(br.go_back(), Some(root.clone()));
+        assert_eq!(br.selected_entry().unwrap().name, "a");
+        assert!(!br.can_back() && br.can_forward());
+        assert_eq!(br.go_back(), None);
+        // Forward twice returns to b.
+        assert_eq!(br.go_forward(), Some(a.clone()));
+        assert_eq!(br.go_forward(), Some(b.clone()));
+        assert!(!br.can_forward());
+        assert_eq!(br.go_forward(), None);
+    }
+
+    #[test]
+    fn history_parent_nav_records_and_fresh_nav_clears_forward() {
+        let t = TempDir::new("hist2");
+        let a = t.dir("a");
+        let root = std::fs::canonicalize(&t.0).unwrap();
+        let a = std::fs::canonicalize(&a).unwrap();
+        let mut br = Browser::new(&t.0);
+        assert!(matches!(br.open_selected(), OpenOutcome::Navigated(_)));
+        assert_eq!(br.cwd, a);
+        // Parent navigation records history too: Back from
+        // root returns into a.
+        assert_eq!(br.go_parent(), Some(root.clone()));
+        assert!(br.can_back() && !br.can_forward());
+        assert_eq!(br.go_back(), Some(a.clone()));
+        assert!(br.can_forward());
+        // A fresh navigation clears the forward stack.
+        assert_eq!(br.go_parent(), Some(root.clone()));
+        assert!(!br.can_forward(), "fresh nav must clear forward");
+        assert!(br.can_back());
+    }
+
+    #[test]
+    fn history_vanished_entry_errors_and_is_discarded() {
+        let t = TempDir::new("hist3");
+        let a = t.dir("a");
+        std::fs::create_dir_all(a.join("b")).unwrap();
+        let root = std::fs::canonicalize(&t.0).unwrap();
+        let a = std::fs::canonicalize(&a).unwrap();
+        let mut br = Browser::new(&t.0);
+        assert!(matches!(br.open_selected(), OpenOutcome::Navigated(_))); // a
+        assert!(matches!(br.open_selected(), OpenOutcome::Navigated(_))); // b
+        assert_eq!(br.go_back(), Some(a.clone()));
+        // Root vanishes from under the back stack: rename the
+        // whole tree away, then Back must error, stay in a,
+        // and discard the dead entry.
+        let moved = t.0.with_file_name(format!(
+            "rust-files-test-hist3-moved-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::rename(&t.0, &moved).unwrap();
+        // cwd `a` also moved, but the listing is already loaded;
+        // the back target (root) no longer exists.
+        assert_eq!(br.go_back(), None);
+        assert!(br.status.contains("CANNOT OPEN"), "{}", br.status);
+        assert_eq!(br.cwd, a);
+        assert!(!br.can_back(), "dead entry discarded");
+        assert!(br.can_forward(), "forward stack untouched");
+        let _ = std::fs::remove_dir_all(&moved);
+        let _ = root;
+    }
+
+    #[test]
+    fn checked_selection_toggle_extend_all_and_clear_on_nav() {
+        let t = TempDir::new("check");
+        let sub = t.dir("sub");
+        std::fs::write(sub.join("x.txt"), b"x").unwrap();
+        t.file("a.txt", b"a");
+        t.file("b.txt", b"b");
+        t.file("c.txt", b"c");
+        let mut br = Browser::new(&t.0);
+        assert_eq!(names(&br.entries), ["sub", "a.txt", "b.txt", "c.txt"]);
+        // Space toggles the cursor row (sub).
+        assert_eq!(br.toggle_checked(), 1);
+        assert!(br.is_checked("sub"));
+        assert_eq!(br.toggle_checked(), 0);
+        // Shift+Down checks current and next, extending.
+        br.move_down(); // a.txt
+        br.extend_checked(1); // checks a.txt, moves to b.txt, checks it
+        assert_eq!(br.selected_entry().unwrap().name, "b.txt");
+        assert!(br.is_checked("a.txt") && br.is_checked("b.txt"));
+        br.extend_checked(1); // c.txt too
+        assert_eq!(br.checked_count(), 3);
+        br.extend_checked(1); // clamped at the bottom, still 3
+        assert_eq!(br.checked_count(), 3);
+        // Ctrl+A checks everything visible.
+        br.check_all();
+        assert_eq!(br.checked_count(), 4);
+        // Navigation clears the checked set: no stale deletes.
+        br.select_first();
+        assert!(matches!(br.open_selected(), OpenOutcome::Navigated(_)));
+        assert_eq!(br.checked_count(), 0);
+        // And Back clears it too.
+        br.check_all();
+        assert_eq!(br.checked_count(), 1);
+        assert!(br.go_back().is_some());
+        assert_eq!(br.checked_count(), 0);
+    }
+
+    #[test]
+    fn delete_plan_confirm_and_cancel() {
+        let t = TempDir::new("del");
+        t.file("a.txt", b"a");
+        t.file("b.txt", b"b");
+        t.file("keep.txt", b"k");
+        let mut br = Browser::new(&t.0);
+        // Nothing checked: no plan, honest status.
+        assert!(!br.begin_delete());
+        assert!(br.pending_delete().is_none());
+        assert!(br.status.contains("NOTHING SELECTED"));
+        // Check a.txt and b.txt.
+        br.toggle_checked();
+        br.move_down();
+        br.toggle_checked();
+        assert!(br.begin_delete());
+        let plan = br.pending_delete().unwrap();
+        let planned: Vec<&str> = plan.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(planned, ["a.txt", "b.txt"]);
+        assert_eq!(plan.attempt_count(), 2);
+        // Cancel deletes nothing and keeps the checks.
+        br.cancel_delete();
+        assert!(br.pending_delete().is_none());
+        assert_eq!(br.checked_count(), 2);
+        assert!(t.0.join("a.txt").exists() && t.0.join("b.txt").exists());
+        // Confirm deletes exactly the checked files.
+        assert!(br.begin_delete());
+        let report = br.confirm_delete().unwrap();
+        assert_eq!(report.deleted, ["a.txt", "b.txt"]);
+        assert!(report.failed.is_empty());
+        assert_eq!(report.summary(), "DELETED 2 ITEMS");
+        assert!(!t.0.join("a.txt").exists() && !t.0.join("b.txt").exists());
+        assert!(t.0.join("keep.txt").exists());
+        assert_eq!(names(&br.entries), ["keep.txt"]);
+        assert_eq!(br.checked_count(), 0);
+        assert_eq!(br.status, "DELETED 2 ITEMS");
+        assert_eq!(br.selected, 0);
+    }
+
+    #[test]
+    fn delete_refuses_nonempty_dir_and_reports_partial_failure() {
+        let t = TempDir::new("del2");
+        let full = t.dir("full");
+        std::fs::write(full.join("inside.txt"), b"x").unwrap();
+        t.dir("empty");
+        t.file("gone.txt", b"g");
+        t.file("real.txt", b"r");
+        let mut br = Browser::new(&t.0);
+        assert_eq!(
+            names(&br.entries),
+            ["empty", "full", "gone.txt", "real.txt"]
+        );
+        br.check_all();
+        assert!(br.begin_delete());
+        let plan = br.pending_delete().unwrap();
+        let full_item = plan.items.iter().find(|i| i.name == "full").unwrap();
+        assert!(
+            full_item.refusal.as_deref().unwrap().contains("NOT EMPTY"),
+            "{full_item:?}"
+        );
+        assert_eq!(plan.attempt_count(), 3);
+        // gone.txt vanishes between plan and confirm.
+        std::fs::remove_file(t.0.join("gone.txt")).unwrap();
+        let report = br.confirm_delete().unwrap();
+        assert_eq!(report.deleted, ["empty", "real.txt"]);
+        assert_eq!(report.failed.len(), 2);
+        assert_eq!(report.failed[0].0, "full");
+        assert!(report.failed[0].1.contains("NOT EMPTY"));
+        assert_eq!(report.failed[1].0, "gone.txt");
+        assert!(report.summary().starts_with("DELETED 2, FAILED 2: full"));
+        // The non-empty directory and its contents survive.
+        assert!(full.join("inside.txt").exists());
+        assert_eq!(names(&br.entries), ["full"]);
+        // The failed item that is still visible stays checked.
+        assert!(br.is_checked("full"));
+        assert_eq!(br.checked_count(), 1);
+    }
+
+    #[test]
+    fn delete_symlink_unlinks_link_not_target() {
+        let t = TempDir::new("del3");
+        let target = t.dir("target");
+        std::fs::write(target.join("precious.txt"), b"p").unwrap();
+        std::os::unix::fs::symlink(&target, t.0.join("link")).unwrap();
+        let mut br = Browser::new(&t.0);
+        // link (symlink to dir) sorts with dirs, before target.
+        assert_eq!(names(&br.entries), ["link", "target"]);
+        br.toggle_checked();
+        assert!(br.begin_delete());
+        let report = br.confirm_delete().unwrap();
+        assert_eq!(report.deleted, ["link"]);
+        assert!(target.join("precious.txt").exists());
+        assert_eq!(names(&br.entries), ["target"]);
     }
 }

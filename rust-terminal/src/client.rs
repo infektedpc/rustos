@@ -332,6 +332,12 @@ impl TerminalState {
             }
         }
         surface.attach(Some(buffer), 0, 0);
+        // Damage the whole surface: compositors that honor
+        // damage (KWin) repaint only damaged regions, so a
+        // commit without damage changes nothing on screen —
+        // typing and scrolling would look frozen. Our
+        // compositor is strict about this too now.
+        surface.damage(0, 0, width, height);
         surface.commit();
         self.dirty = false;
     }
@@ -480,15 +486,23 @@ impl Dispatch<wl_seat::WlSeat, ()> for TerminalState {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_seat::Event::Capabilities {
-            capabilities: wayland_client::WEnum::Value(caps),
-        } = event
-        {
-            if caps.contains(wl_seat::Capability::Keyboard) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            // Match on the raw bits: a capability bit this
+            // client's generated enum does not know parses as
+            // WEnum::Unknown, and that must not cost us the
+            // keyboard and pointer we do understand. Objects
+            // are created once — capabilities can be re-sent,
+            // and a second get_keyboard/get_pointer would leave
+            // duplicate objects behind.
+            let caps = match capabilities {
+                wayland_client::WEnum::Value(caps) => caps,
+                wayland_client::WEnum::Unknown(raw) => wl_seat::Capability::from_bits_truncate(raw),
+            };
+            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
                 let keyboard = state.seat.as_ref().unwrap().get_keyboard(qh, ());
                 state.keyboard = Some(keyboard);
             }
-            if caps.contains(wl_seat::Capability::Pointer) {
+            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
                 // Wheel scrolling only: motion and buttons are
                 // ignored (no mouse selection in this slice).
                 let pointer = state.seat.as_ref().unwrap().get_pointer(qh, ());
@@ -512,12 +526,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for TerminalState {
                 state.focused = true;
                 // Seed the modifier state from the keys held
                 // down when focus arrived (the array is
-                // little-endian u32 keycodes).
+                // little-endian u32 evdev codes; +8 converts
+                // to the internal XKB codes, as in the key
+                // handler below).
                 let held: Vec<u32> = keys
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .map(|c| u32::from_le_bytes(*c))
+                    .map(|c| u32::from_le_bytes(*c) + 8)
                     .collect();
                 state.mods.seed(&held);
                 state.emit(TerminalEvent::Entered);
@@ -531,6 +547,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for TerminalState {
                 state: key_state,
                 ..
             } => {
+                // Wire code is evdev; internal codes are XKB
+                // (see keys.rs).
+                let key = key + 8;
                 let pressed = matches!(
                     key_state,
                     wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed)

@@ -19,6 +19,16 @@
 //! - Keyboard focus when its toplevel is the topmost mapped
 //!   window: `wl_keyboard.enter` on focus, `key` events for every
 //!   evdev key the compositor reads, `leave` when focus moves.
+//!   Key codes on the wire are raw evdev codes, as the protocol
+//!   specifies — clients add 8 themselves for XKB keymap lookup.
+//!   (Sending evdev+8 here paired with clients that expected it,
+//!   and every key was dead on KWin, which sends evdev.)
+//! - Damage is honored, as KWin honors it: on a commit to an
+//!   already-mapped window, only the damaged regions of the new
+//!   buffer replace the stored pixels. A client that commits
+//!   without damage repaints nothing — deliberately strict, so
+//!   our own clients cannot pass here and look frozen (hover and
+//!   keyboard changes never repainting) on a real compositor.
 //! - Pointer focus when its toplevel is the topmost mapped
 //!   window under the pointer: `wl_pointer.enter` / `leave` /
 //!   `motion` / `button` / `axis` from the evdev `EV_REL` /
@@ -77,10 +87,13 @@ pub fn default_socket_path() -> String {
 
 /// A minimal XKB keymap: every key the compositor knows, one
 /// base symbol each (letters get their shifted symbol too).
-/// XKB keycodes are the evdev codes + 8. There is no text
-/// rendering in this slice, so the map only has to be valid
-/// enough for a real client to compile it — a richer keymap
-/// (full symbols, compose, layouts) is a later piece.
+/// The codes in the keymap are XKB keycodes (evdev codes + 8) —
+/// that offset belongs to the keymap only. The `key` events and
+/// the `enter` pressed-keys list carry raw evdev codes, as the
+/// protocol specifies; clients add 8 for keymap lookup. There
+/// is no text rendering in this slice, so the map only has to
+/// be valid enough for a real client to compile it — a richer
+/// keymap (full symbols, compose, layouts) is a later piece.
 const KEYMAP: &str = r#"xkb_keymap {
   xkb_keycodes "minimal" {
     minimum = 8;
@@ -283,7 +296,9 @@ impl WaylandState {
         }
         if let Some((_, new_client, new_surface)) = &new_focus {
             if let Some(keyboards) = self.keyboards.get(new_client) {
-                let keys: Vec<u32> = self.pressed_keys.iter().map(|c| (*c as u32) + 8).collect();
+                // Pressed keys are raw evdev codes on the wire,
+                // like the `key` event itself.
+                let keys: Vec<u32> = self.pressed_keys.iter().map(|c| *c as u32).collect();
                 for kb in keyboards {
                     kb.enter(serial, new_surface, keys_bytes(&keys));
                 }
@@ -316,7 +331,7 @@ impl WaylandState {
         if let Some((_, focus_client, surface)) = self.focused.clone() {
             if focus_client == client_id {
                 let serial = self.next_serial();
-                let keys: Vec<u32> = self.pressed_keys.iter().map(|c| (*c as u32) + 8).collect();
+                let keys: Vec<u32> = self.pressed_keys.iter().map(|c| *c as u32).collect();
                 keyboard.enter(serial, &surface, keys_bytes(&keys));
             }
         }
@@ -470,10 +485,20 @@ impl WaylandState {
     /// pointers. One discrete step is 10 scroll units — the
     /// convention libinput and weston use, so a client that
     /// divides by 10 gets the click count back.
+    ///
+    /// Sign conversion: evdev `REL_WHEEL` is positive when the
+    /// wheel rotates up, but `wl_pointer` axis is positive when
+    /// scrolling down, so vertical steps are negated here.
+    /// `REL_HWHEEL` and the horizontal axis are both positive
+    /// to the right, so horizontal steps pass through. (Passing
+    /// vertical steps through unnegated inverted the wheel for
+    /// any standard client; our own clients followed the
+    /// wl_pointer convention, so they scrolled the wrong way
+    /// through this compositor and the right way on KWin.)
     fn pointer_axis(&mut self, axis: u16, steps: i32) {
-        let axis = match axis {
-            REL_WHEEL => wl_pointer::Axis::VerticalScroll,
-            REL_HWHEEL => wl_pointer::Axis::HorizontalScroll,
+        let (axis, steps) = match axis {
+            REL_WHEEL => (wl_pointer::Axis::VerticalScroll, -steps),
+            REL_HWHEEL => (wl_pointer::Axis::HorizontalScroll, steps),
             _ => return,
         };
         let Some((_, client_id, _)) = self.pointer_focus.clone() else {
@@ -694,7 +719,8 @@ impl WaylandServer {
             KeyState::Repeat => wl_keyboard::KeyState::Repeated,
         };
         for keyboard in keyboards {
-            keyboard.key(serial, time, key.code as u32 + 8, state);
+            // Raw evdev code on the wire; clients add 8 for XKB.
+            keyboard.key(serial, time, key.code as u32, state);
         }
         if let Err(e) = self.display.flush_clients() {
             println!("[wayland] flush failed: {e}");
@@ -803,9 +829,23 @@ impl Dispatch<WlSurface, (), WaylandState> for WaylandState {
             Request::Attach { buffer, .. } => {
                 state.windows.attach(&resource.id(), buffer.map(|b| b.id()));
             }
-            Request::Damage { .. } | Request::DamageBuffer { .. } => {
-                // Damage is ignored: every commit repaints the
-                // whole window.
+            Request::Damage {
+                x,
+                y,
+                width,
+                height,
+            }
+            | Request::DamageBuffer {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                // Damage is honored at commit time, as KWin
+                // honors it: only damaged regions repaint. A
+                // client that commits without damage changes
+                // nothing on screen.
+                state.windows.damage(&resource.id(), x, y, width, height);
             }
             Request::Frame { callback } => {
                 let callback: WlCallback = data_init.init(callback, ());

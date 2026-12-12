@@ -111,7 +111,11 @@ pub enum PointerEvent {
     /// ...), pressed?
     Button { code: u16, pressed: bool },
     /// Wheel: `REL_WHEEL` (8, vertical) or `REL_HWHEEL` (6,
-    /// horizontal), in discrete steps (negative = up/left).
+    /// horizontal), in discrete evdev steps — `REL_WHEEL` is
+    /// positive when the wheel rotates up, `REL_HWHEEL`
+    /// positive to the right. (The `wl_pointer` axis sign
+    /// differs for vertical; the conversion lives in
+    /// `pointer_axis`.)
     Axis { axis: u16, steps: i32 },
 }
 

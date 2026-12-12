@@ -39,15 +39,21 @@ use wayland_protocols::xdg::shell::client::{
 use crate::launch::{apps_from_manifest, apps_from_status, SupervisorClient};
 use crate::ui::{utc_clock_now, Launcher};
 
-/// Wayland key codes (evdev code + 8 — the compositor sends the
-/// XKB keycode, which is the evdev code offset by 8).
+/// Internal key codes: XKB keycodes (evdev code + 8). The
+/// `wl_keyboard` key field carries the raw evdev code by
+/// protocol, so the dispatch handler adds 8 at the boundary
+/// and everything past it speaks XKB, like a client feeding
+/// xkbcommon. (Expecting evdev+8 on the wire paired with our
+/// compositor sending it, and every key was dead on KWin,
+/// which sends evdev.)
 pub const KEY_UP: u32 = 111; // evdev KEY_UP 103
 pub const KEY_DOWN: u32 = 116; // evdev KEY_DOWN 108
 pub const KEY_ENTER: u32 = 36; // evdev KEY_ENTER 28
 pub const KEY_ESC: u32 = 9; // evdev KEY_ESC 1
 
-/// The evdev button code for the left mouse button (the
-/// compositor sends Wayland button codes as evdev codes).
+/// The evdev button code for the left mouse button — the
+/// `wl_pointer` button field is the evdev code by protocol,
+/// no offset, on every compositor.
 pub const BTN_LEFT: u32 = 0x110;
 
 /// The Wayland socket path when no flag overrides it — the same
@@ -207,6 +213,12 @@ impl ShellState {
             }
         }
         surface.attach(Some(buffer), 0, 0);
+        // Damage the whole surface: compositors that honor
+        // damage (KWin) repaint only damaged regions, so a
+        // commit without damage changes nothing on screen —
+        // hover and keyboard changes would look frozen. Our
+        // compositor is strict about this too now.
+        surface.damage(0, 0, width, height);
         surface.commit();
         self.dirty = false;
     }
@@ -413,15 +425,23 @@ impl Dispatch<wl_seat::WlSeat, ()> for ShellState {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_seat::Event::Capabilities {
-            capabilities: wayland_client::WEnum::Value(caps),
-        } = event
-        {
-            if caps.contains(wl_seat::Capability::Keyboard) {
+        if let wl_seat::Event::Capabilities { capabilities } = event {
+            // Match on the raw bits: a capability bit this
+            // client's generated enum does not know parses as
+            // WEnum::Unknown, and that must not cost us the
+            // keyboard and pointer we do understand. Objects
+            // are created once — capabilities can be re-sent,
+            // and a second get_keyboard/get_pointer would leave
+            // duplicate objects behind.
+            let caps = match capabilities {
+                wayland_client::WEnum::Value(caps) => caps,
+                wayland_client::WEnum::Unknown(raw) => wl_seat::Capability::from_bits_truncate(raw),
+            };
+            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
                 let keyboard = state.seat.as_ref().unwrap().get_keyboard(qh, ());
                 state.keyboard = Some(keyboard);
             }
-            if caps.contains(wl_seat::Capability::Pointer) {
+            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
                 let pointer = state.seat.as_ref().unwrap().get_pointer(qh, ());
                 state.pointer = Some(pointer);
             }
@@ -518,6 +538,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ShellState {
                 state: key_state,
                 ..
             } => {
+                // Wire code is evdev; internal codes are XKB.
+                let key = key + 8;
                 let pressed = matches!(
                     key_state,
                     wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed)

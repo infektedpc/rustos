@@ -393,6 +393,7 @@ impl Dispatch<XdgSurface, ()> for ClientState {
                 state.pool_fd = Some(fd);
                 let surface = state.surface.as_ref().unwrap();
                 surface.attach(Some(&buffer), 0, 0);
+                surface.damage(0, 0, width, height);
                 surface.frame(qh, ());
                 surface.commit();
                 let _ = state.ev_tx.send(ClientEvent::Committed { title });
@@ -708,20 +709,23 @@ fn wayland_window_shows_in_frame_and_receives_keys() {
     })
     .expect("client never got keyboard enter");
 
-    // KEY_A press (evdev 30) arrives as Wayland key 38.
+    // KEY_A press (evdev 30) arrives as Wayland key 30: the
+    // wl_keyboard key field is the raw evdev code by protocol
+    // (clients add 8 themselves for XKB lookup). Sending
+    // evdev+8 here is what made every key dead on KWin.
     rustix::io::write(&input_writer, &key_bytes(30, 1)).unwrap();
     let key = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
         matches!(e, ClientEvent::Key { .. })
     })
     .expect("no key event reached the client");
-    assert_eq!(key, ClientEvent::Key { code: 38, state: 1 });
+    assert_eq!(key, ClientEvent::Key { code: 30, state: 1 });
     // And the release.
     rustix::io::write(&input_writer, &key_bytes(30, 0)).unwrap();
     let key = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
-        matches!(e, ClientEvent::Key { code: 38, state: 0 })
+        matches!(e, ClientEvent::Key { code: 30, state: 0 })
     })
     .expect("no key release reached the client");
-    assert_eq!(key, ClientEvent::Key { code: 38, state: 0 });
+    assert_eq!(key, ClientEvent::Key { code: 30, state: 0 });
 
     // Disconnect: the window leaves the frame (the purple square
     // of the first frame shows through the center again).
@@ -913,8 +917,10 @@ fn wayland_pointer_motion_button_and_axis() {
         "button release did not reach the client"
     );
 
-    // Wheel: one step up is a vertical axis of -10 units.
-    rustix::io::write(&input_writer, &event_bytes(2, 8, -1)).unwrap(); // REL_WHEEL
+    // Wheel: evdev REL_WHEEL +1 is one step up, which is a
+    // wl_pointer vertical axis of -10 units (axis is positive
+    // scrolling down; evdev is positive scrolling up).
+    rustix::io::write(&input_writer, &event_bytes(2, 8, 1)).unwrap(); // REL_WHEEL
     let axis = wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
         matches!(e, ClientEvent::PointerAxis { .. })
     })

@@ -1,7 +1,12 @@
 //! Map Wayland keyboard keycodes to the bytes the pty gets.
 //!
-//! The compositor sends XKB keycodes (evdev code + 8) and no
-//! `modifiers` event, so the client tracks Shift / Ctrl / Alt
+//! The `wl_keyboard` key field carries the raw evdev code by
+//! protocol; the dispatch handler adds 8 at the boundary, so
+//! everything in this module speaks XKB keycodes (evdev + 8),
+//! like a client feeding xkbcommon. (Expecting evdev+8 on the
+//! wire paired with our compositor sending it, and every key
+//! was dead on KWin, which sends evdev.) No `modifiers` event
+//! is consumed, so the client tracks Shift / Ctrl / Alt
 //! itself from the modifier keys' own press/release events —
 //! the `enter` event's held-keys list seeds the state, so a
 //! Shift held before the window gains focus is still honored.
@@ -44,7 +49,7 @@ pub const KEY_RIGHT: u32 = 114; // evdev 106
 pub const KEY_SPACE: u32 = 65; // evdev 57
 pub const KEY_SLASH: u32 = 61; // evdev 53
 pub const KEY_PAGE_UP: u32 = 112; // evdev 104
-pub const KEY_PAGE_DOWN: u32 = 117; // evdev 105
+pub const KEY_PAGE_DOWN: u32 = 117; // evdev 109
 
 /// What a scrollback key does. Shift+PageUp scrolls the view
 /// one screenful toward older output, Shift+PageDown one

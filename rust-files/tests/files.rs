@@ -377,3 +377,228 @@ fn files_missing_start_dir_falls_back_and_quits() {
     assert!(done.is_ok(), "files run failed: {done:?}");
     let _ = std::fs::remove_file(&wl_socket);
 }
+
+/// Count non-dark pixels in a horizontal band — "is there
+/// text/a row here" without depending on exact glyph shapes.
+fn band_ink(px: &[u8], y0: u32, y1: u32) -> usize {
+    let mut n = 0;
+    for y in y0..y1 {
+        for x in 192..832 {
+            if px_at(px, 1024, x, y) != DARK {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+#[test]
+fn files_nav_buttons_and_alt_arrows() {
+    let _guard = lock();
+    let tag = "navbtn";
+    let root = make_tree(tag);
+    let wl_socket = format!("/tmp/rust-files-it-wl-{tag}-{}.sock", std::process::id());
+    let (mut comp, input_writer) = make_compositor(&wl_socket);
+    let (ev_rx, done_rx) = spawn_files(&wl_socket, root.clone());
+    let root_s = root.display().to_string();
+    let adir = root.join("adir").display().to_string();
+
+    let shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 512, ROW0_Y) == BLUE)
+            .unwrap_or(false)
+    });
+    assert!(shown, "file manager window never appeared in the frame");
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::Entered)
+    })
+    .expect("files never got keyboard enter");
+
+    // Enter navigates into adir (row 0 selected at start).
+    press(&input_writer, 28); // KEY_ENTER
+    wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::Navigated(p) if *p == adir),
+    )
+    .expect("Enter did not navigate into adir");
+    // Inside adir there is one entry: row 1's band is empty.
+    let inside = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| band_ink(&px, ROW1_Y - 12, ROW1_Y + 12) == 0)
+            .unwrap_or(false)
+    });
+    assert!(inside, "subdir listing never appeared");
+
+    // Click the Back button. Window at (192,184); Back button
+    // local center (34,24) -> global (226,208). The pointer
+    // starts at the output center (512,384).
+    rustix::io::write(&input_writer, &event_bytes(2, 0, -286)).unwrap(); // REL_X
+    rustix::io::write(&input_writer, &event_bytes(2, 1, -176)).unwrap(); // REL_Y
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 1)).unwrap(); // BTN_LEFT
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 0)).unwrap();
+    wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::Navigated(p) if *p == root_s),
+    )
+    .expect("Back button did not return to the parent listing");
+    // The listing changed in pixels: row 1 has text again,
+    // and row 0 (adir, where we came from) is selected blue.
+    let back_shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| {
+                px_at(&px, 1024, 512, ROW0_Y) == BLUE && band_ink(&px, ROW1_Y - 12, ROW1_Y + 12) > 0
+            })
+            .unwrap_or(false)
+    });
+    assert!(back_shown, "parent listing did not repaint after Back");
+
+    // Alt+Right goes Forward into adir again (evdev
+    // KEY_LEFTALT 56 held while KEY_RIGHT 106 presses).
+    rustix::io::write(&input_writer, &key_bytes(56, 1)).unwrap();
+    press(&input_writer, 106);
+    rustix::io::write(&input_writer, &key_bytes(56, 0)).unwrap();
+    wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::Navigated(p) if *p == adir),
+    )
+    .expect("Alt+Right did not go forward into adir");
+
+    // Alt+Left goes Back to root.
+    rustix::io::write(&input_writer, &key_bytes(56, 1)).unwrap();
+    press(&input_writer, 105); // KEY_LEFT
+    rustix::io::write(&input_writer, &key_bytes(56, 0)).unwrap();
+    wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::Navigated(p) if *p == root_s),
+    )
+    .expect("Alt+Left did not go back to root");
+
+    press(&input_writer, 1); // KEY_ESC
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::Quit)
+    })
+    .expect("files never quit on Esc");
+    let done = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("files thread never returned");
+    assert!(done.is_ok(), "files run failed: {done:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&wl_socket);
+}
+
+#[test]
+fn files_delete_cancel_then_confirm() {
+    let _guard = lock();
+    let tag = "delete";
+    let root = make_tree(tag);
+    let wl_socket = format!("/tmp/rust-files-it-wl-{tag}-{}.sock", std::process::id());
+    let (mut comp, input_writer) = make_compositor(&wl_socket);
+    let (ev_rx, done_rx) = spawn_files(&wl_socket, root.clone());
+
+    let shown = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| px_at(&px, 1024, 512, ROW0_Y) == BLUE)
+            .unwrap_or(false)
+    });
+    assert!(shown, "file manager window never appeared in the frame");
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::Entered)
+    })
+    .expect("files never got keyboard enter");
+
+    // Check bfile.txt and zfile.txt: Down, Space, Down, Space
+    // (evdev KEY_DOWN 108, KEY_SPACE 57).
+    press(&input_writer, 108);
+    press(&input_writer, 57);
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::CheckedChanged(1))
+    })
+    .expect("Space did not check bfile.txt");
+    press(&input_writer, 108);
+    press(&input_writer, 57);
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::CheckedChanged(2))
+    })
+    .expect("Space did not check zfile.txt");
+
+    // Click the header Delete button: local center (580,24)
+    // -> global (772,208); pointer starts at (512,384).
+    rustix::io::write(&input_writer, &event_bytes(2, 0, 260)).unwrap(); // REL_X
+    rustix::io::write(&input_writer, &event_bytes(2, 1, -176)).unwrap(); // REL_Y
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 1)).unwrap(); // BTN_LEFT
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 0)).unwrap();
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::DeleteConfirmation(2))
+    })
+    .expect("Delete button did not open the confirmation");
+    // Nothing deleted yet — confirmation is mandatory.
+    assert!(root.join("bfile.txt").exists() && root.join("zfile.txt").exists());
+
+    // Esc cancels (does not quit): nothing deleted, checks kept.
+    press(&input_writer, 1); // KEY_ESC
+    wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::StatusChanged(s) if s.contains("CANCELLED")),
+    )
+    .expect("Esc did not cancel the deletion");
+    assert!(root.join("bfile.txt").exists() && root.join("zfile.txt").exists());
+
+    // Delete key (evdev 111) reopens; click the panel's
+    // Delete button. Panel for 2 names: local (60,118)
+    // 520x164; confirm button local center (509,248) ->
+    // global (701,432). Pointer is at (772,208).
+    press(&input_writer, 111); // KEY_DELETE
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::DeleteConfirmation(2))
+    })
+    .expect("Delete key did not reopen the confirmation");
+    rustix::io::write(&input_writer, &event_bytes(2, 0, -71)).unwrap(); // REL_X
+    rustix::io::write(&input_writer, &event_bytes(2, 1, 224)).unwrap(); // REL_Y
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 1)).unwrap(); // BTN_LEFT
+    rustix::io::write(&input_writer, &event_bytes(1, 0x110, 0)).unwrap();
+    wait_event(
+        &mut comp,
+        &ev_rx,
+        Duration::from_secs(5),
+        |e| matches!(e, FilesEvent::StatusChanged(s) if s == "DELETED 2 ITEMS"),
+    )
+    .expect("confirm did not delete the checked files");
+    // Gone from disk; adir and its contents remain.
+    assert!(!root.join("bfile.txt").exists() && !root.join("zfile.txt").exists());
+    assert!(root.join("adir/inside.txt").exists());
+    // Gone from the listing in pixels: only adir remains, so
+    // row 1's band is empty and row 0 is selected blue.
+    let after = step_until(&mut comp, Duration::from_secs(5), |c| {
+        last_frame_pixels(c)
+            .map(|px| {
+                px_at(&px, 1024, 512, ROW0_Y) == BLUE
+                    && band_ink(&px, ROW1_Y - 12, ROW1_Y + 12) == 0
+            })
+            .unwrap_or(false)
+    });
+    assert!(after, "listing did not repaint after deletion");
+
+    press(&input_writer, 1); // KEY_ESC
+    wait_event(&mut comp, &ev_rx, Duration::from_secs(5), |e| {
+        matches!(e, FilesEvent::Quit)
+    })
+    .expect("files never quit on Esc");
+    let done = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("files thread never returned");
+    assert!(done.is_ok(), "files run failed: {done:?}");
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&wl_socket);
+}
