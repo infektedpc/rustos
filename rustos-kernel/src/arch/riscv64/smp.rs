@@ -57,7 +57,7 @@
 //! stack is shared by no one), skip the BSS clear (the boot hart
 //! already did it — clearing it again would zero the live
 //! globals out from under the boot hart), and call
-//! [`riscv_secondary_main`]. That function installs its own
+//! `riscv_secondary_main`. That function installs its own
 //! `stvec`/`sscratch` (its own trap frame — see `trap`), enables
 //! the *shared* Sv39 identity map (the root the boot hart stored
 //! in [`set_satp_root`] before starting it — a secondary starts
@@ -312,7 +312,7 @@ mod runtime {
         let mut up = 0usize;
         let mut failed = 0usize;
         for hart in secondaries {
-            let start_addr = _start as *const () as usize;
+            let start_addr = crate::audited::riscv64::start_addr();
             let err = sbi::hart_start(hart, start_addr, secondary_opaque(dtb_ptr));
             if err != 0 {
                 riscv_println!(
@@ -367,8 +367,10 @@ mod runtime {
     /// shared state: no heap init, no PLIC, no disk / GPU / net,
     /// no userspace load — the boot hart already did all of that,
     /// and doing it twice would corrupt it.
-    #[no_mangle]
-    pub extern "C" fn riscv_secondary_main(hart_id: usize, dtb_ptr: usize) -> ! {
+    pub(crate) extern "C" fn riscv_secondary_main_impl(
+        hart_id: usize,
+        dtb_ptr: usize,
+    ) -> ! {
         let _ = dtb_ptr; // The DTB is already parsed (boot hart);
         // the secondary needs nothing from it — the timebase and
         // the Sstc/SBI-TIME choice live in the timer statics.
@@ -395,17 +397,12 @@ mod runtime {
         secondary_idle_loop(hart_id);
     }
 
-    // The `_start` symbol (the binary crate's assembly): the HSM
-    // start address for every secondary hart. Declared here,
-    // defined in the binary crate — the same pattern as
-    // `riscv_trap_entry` in `trap.rs`.
-    unsafe extern "C" {
-        fn _start();
-    }
 }
 
 #[cfg(target_arch = "riscv64")]
-pub use runtime::{riscv_secondary_main, satp_root, set_satp_root, start_secondary_harts};
+pub(crate) use runtime::riscv_secondary_main_impl;
+#[cfg(target_arch = "riscv64")]
+pub use runtime::{satp_root, set_satp_root, start_secondary_harts};
 
 #[cfg(test)]
 mod tests {
@@ -522,7 +519,7 @@ mod tests {
         // each scheduler's `current`, ticks, and switches evolve
         // independently, and a preemption on hart 1 never moves
         // hart 0's current task.
-        use rustos_scheduler::{Scheduler, Task, TaskId};
+        use rustos_scheduler::{Scheduler, TaskId};
 
         fn idle_entry() {}
         fn sched_with_tasks(names: &[(&'static str, u8)]) -> (Scheduler, Vec<TaskId>) {
@@ -530,7 +527,7 @@ mod tests {
             let mut ids = Vec::new();
             for (name, prio) in names {
                 let buf = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 8192]));
-                let rsp = unsafe { Task::prepare_stack(buf.as_mut_ptr(), buf.len(), idle_entry) }
+                let rsp = crate::audited::prepare_task_stack(buf.as_mut_ptr(), buf.len(), idle_entry)
                     .expect("stack");
                 let top = buf.as_ptr() as u64 + buf.len() as u64;
                 ids.push(sched.add_task(name, *prio, rsp, top, buf.len(), idle_entry));
@@ -594,7 +591,7 @@ mod tests {
             for (i, name) in [(0, "idle"), (1, "worker-a"), (2, "worker-b")] {
                 let buf = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 8192]));
                 let rsp =
-                    unsafe { Task::prepare_stack(buf.as_mut_ptr(), buf.len(), idle_entry) }
+                    crate::audited::prepare_task_stack(buf.as_mut_ptr(), buf.len(), idle_entry)
                         .expect("stack");
                 let top = buf.as_ptr() as u64 + buf.len() as u64;
                 slot.add_existing(Task::new(TaskId(i), name, 5, rsp, top, buf.len(), idle_entry));
@@ -625,7 +622,7 @@ mod tests {
         // slot 0's: after adding it there, the boot slot holds
         // it and slot 0 is still empty.
         let buf = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 8192]));
-        let rsp = unsafe { Task::prepare_stack(buf.as_mut_ptr(), buf.len(), idle_entry) }
+        let rsp = crate::audited::prepare_task_stack(buf.as_mut_ptr(), buf.len(), idle_entry)
             .expect("stack");
         let top = buf.as_ptr() as u64 + buf.len() as u64;
         slots[boot_hart].add_existing(Task::new(init_pid, "init", 5, rsp, top, buf.len(), idle_entry));

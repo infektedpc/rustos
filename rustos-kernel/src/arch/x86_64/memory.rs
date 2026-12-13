@@ -9,18 +9,21 @@
 //!   address and initialise the global [`ALLOCATOR`].
 //!
 //! The heap is what makes `Box`, `Vec`, and `Rc` available in the kernel
-//! (`alloc` crate). Everything in this module is `unsafe` where it touches
-//! page tables or raw frames, and the call sites in `main.rs` are the
-//! only places that unsafety is discharged.
+//! (`alloc` crate). The raw page-table and frame operations live in
+//! the audited layer; this module owns the heap layout and policy.
 
-use bootloader_api::info::{MemoryRegion, MemoryRegionKind};
+use bootloader_api::info::MemoryRegion;
 use bootloader_api::BootInfo;
 use linked_list_allocator::LockedHeap;
 use x86_64::structures::paging::mapper::MapToError;
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
+    FrameAllocator, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB,
 };
 use x86_64::{PhysAddr, VirtAddr};
+
+/// The boot frame allocator (audited layer: its `FrameAllocator`
+/// implementation is the raw part).
+pub use crate::audited::x86_64::BootInfoFrameAllocator;
 
 /// Global heap allocator. Empty until [`init_heap`] runs.
 ///
@@ -56,29 +59,12 @@ pub const HEAP_SIZE: usize = 16 * 1024 * 1024;
 
 /// Create an `OffsetPageTable` for the kernel's own page tables.
 ///
-/// # Safety
-///
-/// The caller must guarantee that `physical_memory_offset` is the offset
-/// the bootloader mapped all of physical memory at (requested in the
-/// kernel's `BootloaderConfig`), and that the active level-4 table is
-/// the one the bootloader set up.
-pub unsafe fn init(physical_memory_offset: VirtAddr) -> OffsetPageTable<'static> {
-    let level_4_table = unsafe { active_level_4_table(physical_memory_offset) };
-    OffsetPageTable::new(level_4_table, physical_memory_offset)
-}
-
-/// The active level-4 page table, accessed through the physical-memory
-/// mapping.
-unsafe fn active_level_4_table(
-    physical_memory_offset: VirtAddr,
-) -> &'static mut PageTable {
-    use x86_64::registers::control::Cr3;
-
-    let (level_4_table_frame, _) = Cr3::read();
-    let phys = level_4_table_frame.start_address();
-    let virt = physical_memory_offset + phys.as_u64();
-    let page_table_ptr: *mut PageTable = virt.as_mut_ptr();
-    unsafe { &mut *page_table_ptr }
+/// `physical_memory_offset` must be the offset the bootloader
+/// mapped all of physical memory at (requested in the kernel's
+/// `BootloaderConfig`); the only caller passes the value from
+/// `BootInfo` at boot.
+pub fn init(physical_memory_offset: VirtAddr) -> OffsetPageTable<'static> {
+    crate::audited::x86_64::init_offset_page_table(physical_memory_offset)
 }
 
 /// Map the heap pages and initialise the global allocator.
@@ -104,14 +90,10 @@ pub fn init_heap(
             .allocate_frame()
             .ok_or(MapToError::FrameAllocationFailed)?;
         let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
-        unsafe {
-            mapper.map_to(page, frame, flags, frame_allocator)?.flush();
-        }
+        crate::audited::x86_64::map_page(mapper, page, frame, flags, frame_allocator)?.flush();
     }
 
-    unsafe {
-        ALLOCATOR.lock().init(HEAP_START as *mut u8, HEAP_SIZE);
-    }
+    crate::audited::x86_64::init_locked_heap(&ALLOCATOR, HEAP_START, HEAP_SIZE);
     Ok(())
 }
 
@@ -122,11 +104,9 @@ pub fn init_heap(
 /// not one from the allocator — the allocator is only used for the
 /// intermediate page-table frames `map_to` may need.
 ///
-/// # Safety
-///
-/// The caller must guarantee `phys_addr` really is a device register
-/// page (mapping RAM as uncacheable MMIO, or mapping the wrong device,
-/// corrupts the machine's view of memory).
+/// `phys_addr` must really be a device register page (mapping RAM
+/// as uncacheable MMIO, or mapping the wrong device, corrupts the
+/// machine's view of memory); callers pass known device bases.
 pub fn map_mmio_page(
     mapper: &mut OffsetPageTable,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
@@ -135,55 +115,8 @@ pub fn map_mmio_page(
     let page = Page::containing_address(VirtAddr::new(phys_addr));
     let frame = PhysFrame::containing_address(PhysAddr::new(phys_addr));
     let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_CACHE;
-    unsafe {
-        mapper.map_to(page, frame, flags, frame_allocator)?.flush();
-    }
+    crate::audited::x86_64::map_page(mapper, page, frame, flags, frame_allocator)?.flush();
     Ok(())
-}
-
-/// A frame allocator backed by the bootloader's memory map.
-///
-/// Yields each 4 KiB frame of every `Usable` region exactly once, in
-/// address order. Frames belonging to the bootloader, the kernel image,
-/// or unknown firmware regions are never handed out.
-pub struct BootInfoFrameAllocator {
-    memory_regions: &'static bootloader_api::info::MemoryRegions,
-    next: usize,
-}
-
-impl BootInfoFrameAllocator {
-    /// Create an allocator over the memory regions from `BootInfo`.
-    ///
-    /// # Safety
-    ///
-    /// The caller must pass the regions the bootloader actually reported
-    /// for this boot; using a stale or fabricated map could hand out
-    /// frames that are in use.
-    pub unsafe fn init(memory_regions: &'static bootloader_api::info::MemoryRegions) -> Self {
-        BootInfoFrameAllocator {
-            memory_regions,
-            next: 0,
-        }
-    }
-
-    /// Iterator over all usable 4 KiB frames, in address order.
-    fn usable_frames(&self) -> impl Iterator<Item = PhysFrame> {
-        // The bootloader's memory map: only `Usable` regions are ours.
-        let regions = self.memory_regions.iter();
-        let usable_regions = regions.filter(|r| r.kind == MemoryRegionKind::Usable);
-        // Each region yields its 4 KiB frames, low address first.
-        let addr_ranges = usable_regions.map(|r| (r.start..r.end).step_by(4096));
-        let frame_starts = addr_ranges.flatten();
-        frame_starts.map(|addr| PhysFrame::containing_address(PhysAddr::new(addr)))
-    }
-}
-
-unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
-    fn allocate_frame(&mut self) -> Option<PhysFrame> {
-        let frame = self.usable_frames().nth(self.next);
-        self.next += 1;
-        frame
-    }
 }
 
 /// Re-exported so `main.rs` can name the type without reaching into
@@ -203,31 +136,20 @@ mod tests {
         // the kernel uses, just pointed at test memory instead of
         // mapped pages — and a *local* Heap, not the global allocator,
         // because the test harness itself needs the std allocator.
-        static mut HEAP_BUF: [u8; 4096] = [0; 4096];
-        let heap_ptr = &raw mut HEAP_BUF as *mut u8;
         let mut heap = Heap::empty();
-        unsafe {
-            heap.init(heap_ptr, 4096);
-        }
+        crate::audited::x86_64::init_test_heap(&mut heap);
         assert!(heap.free() > 0);
 
         let layout = Layout::from_size_align(8, 8).unwrap();
         let ptr = heap.allocate_first_fit(layout).unwrap();
-        unsafe {
-            ptr.as_ptr().write_bytes(0xab, 8);
-            assert_eq!(*ptr.as_ptr(), 0xab);
-        }
+        assert_eq!(crate::audited::x86_64::test_heap_write_read(ptr), 0xab);
         assert!(heap.used() >= 8);
 
-        unsafe {
-            heap.deallocate(ptr, layout);
-        }
+        crate::audited::x86_64::test_heap_deallocate(&mut heap, ptr, layout);
         // Freed memory is reusable: allocate again and get a block back.
         // (`allocate_first_fit` returns `Result`, so unwrapping already
         // proves the pointer is non-null.)
         let again = heap.allocate_first_fit(layout).unwrap();
-        unsafe {
-            heap.deallocate(again, layout);
-        }
+        crate::audited::x86_64::test_heap_deallocate(&mut heap, again, layout);
     }
 }

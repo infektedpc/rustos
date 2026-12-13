@@ -190,7 +190,7 @@ mod tests {
             bytes_per_pixel: 4,
             stride: 1280,
         };
-        unsafe { FrameBuffer::new(buf.as_ptr() as u64, info) }
+        crate::audited::x86_64::bootloader_framebuffer(buf.as_ptr() as u64, info)
     }
 
     #[test]

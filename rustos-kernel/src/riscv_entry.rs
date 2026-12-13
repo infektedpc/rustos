@@ -10,8 +10,9 @@
 //! `_start` is a kernel that never boots, with no error anywhere.
 //! The same reason puts `riscv_trap_entry` here: `stvec` points at
 //! it, so it must exist in the final ELF. The Rust side
-//! (`riscv_kernel_main`, `riscv_trap_handler`) lives in the library
-//! (`arch::riscv64::start`, `arch::riscv64::trap`); this file is
+//! (`riscv_kernel_main`, `riscv_trap_handler`) lives in the
+//! library's audited layer, forwarding to the implementations in
+//! `arch::riscv64::start` / `arch::riscv64::trap`; this file is
 //! only the assembly that calls it.
 //!
 //! What `_start` does, in order:
@@ -127,6 +128,10 @@
 
 use core::arch::global_asm;
 
+// SAFETY: this is the audited `_start` entry assembly. OpenSBI
+// enters it in S-mode with `a0` = hart id and `a1` = DTB pointer
+// (or the secondary-hart opaque); the contract above is the
+// invariant the assembly maintains before calling Rust.
 global_asm!(
     ".section .text._start, \"ax\"",
     ".globl _start",
@@ -206,6 +211,10 @@ global_asm!(
 // catch, while `.data` (before `.bss` in `linker-riscv64.ld`)
 // survives the clear. A `.word 0` in `.data` is file-backed, so
 // the loader brings it up as 0 on a real boot.
+//
+// SAFETY: this defines only the `BOOT_STARTED` data word in
+// `.data`; `_start` is its sole writer, via the atomic swap
+// described above.
 global_asm!(
     ".section .data",
     ".balign 4",
@@ -219,6 +228,11 @@ global_asm!(
 // Offsets match `RiscvTrapFrame` (`arch::riscv64::frame`):
 // `regs[i]` at `8*i`, `sepc` at 256, `sstatus` at 264, `stval`
 // at 272, `kernel_sp` at 280, `hart_id` at 288.
+//
+// SAFETY: this is the audited trap-entry assembly. `stvec`
+// points here and `sscratch` holds the current task's valid,
+// writable trap frame on entry; the offsets above are pinned
+// against `RiscvTrapFrame` by host tests.
 global_asm!(
     ".section .text.riscv_trap_entry, \"ax\"",
     ".globl riscv_trap_entry",
@@ -361,6 +375,11 @@ global_asm!(
 // frame's `sepc` with the interrupted PC). The `sret` at the end
 // re-enables interrupts from the frame's SPIE bit, so the user
 // task still starts with them on.
+//
+// SAFETY: this is the audited user-entry assembly. It is only
+// reached by the first switch to a user task, with `sscratch`
+// holding that task's pre-filled trap frame; the offsets above
+// are pinned against `RiscvTrapFrame` by host tests.
 global_asm!(
     ".section .text.riscv_user_entry, \"ax\"",
     ".globl riscv_user_entry",

@@ -100,11 +100,11 @@ impl RiscvInterruptController {
     }
 
     fn read(&self, offset: usize) -> u32 {
-        unsafe { core::ptr::read_volatile((self.base + offset) as *const u32) }
+        crate::audited::mmio_read_u32(self.base, offset)
     }
 
     fn write(&self, offset: usize, value: u32) {
-        unsafe { core::ptr::write_volatile((self.base + offset) as *mut u32, value) }
+        crate::audited::mmio_write_u32(self.base, offset, value)
     }
 
     /// Priority register offset for `irq`.

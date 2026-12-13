@@ -103,7 +103,7 @@
 
 use crate::memory::map_mmio_page;
 use crate::tasks;
-use crate::{gdt, hlt_loop, println, serial_println, syscall};
+use crate::{gdt, hlt_loop, println, serial_println};
 use crate::syscall::SYSCALL_VECTOR;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use lazy_static::lazy_static;
@@ -115,8 +115,7 @@ use rustos_interrupts::{
 };
 use rustos_interrupts::{pit};
 use rustos_scheduler::{
-    enter, prepare_ring3_stack, switch, Context, Ring3Frame, Scheduler, Task, TaskId, TaskState,
-    TickOutcome,
+    prepare_ring3_stack, Context, Ring3Frame, Scheduler, Task, TaskId, TaskState, TickOutcome,
 };
 use spin::Mutex;
 use x86_64::structures::gdt::SegmentSelector;
@@ -184,97 +183,7 @@ static MODE: AtomicU8 = AtomicU8::new(0);
 /// one variable from the table entirely, and `init_idt` dumps gates
 /// 32/33 to serial so every boot proves it.
 fn build_idt(cs: SegmentSelector) -> InterruptDescriptorTable {
-    let mut idt = InterruptDescriptorTable::new();
-    unsafe {
-        idt.divide_error
-            .set_handler_fn(divide_error_handler)
-            .set_code_selector(cs);
-        idt.debug
-            .set_handler_fn(debug_handler)
-            .set_code_selector(cs);
-        idt.non_maskable_interrupt
-            .set_handler_fn(nmi_handler)
-            .set_code_selector(cs);
-        idt.breakpoint
-            .set_handler_fn(breakpoint_handler)
-            .set_code_selector(cs);
-        idt.overflow
-            .set_handler_fn(overflow_handler)
-            .set_code_selector(cs);
-        idt.bound_range_exceeded
-            .set_handler_fn(bound_range_handler)
-            .set_code_selector(cs);
-        idt.invalid_opcode
-            .set_handler_fn(invalid_opcode_handler)
-            .set_code_selector(cs);
-        idt.device_not_available
-            .set_handler_fn(device_not_available_handler)
-            .set_code_selector(cs);
-        idt.double_fault
-            .set_handler_fn(double_fault_handler)
-            .set_code_selector(cs)
-            .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
-        idt.invalid_tss
-            .set_handler_fn(invalid_tss_handler)
-            .set_code_selector(cs);
-        idt.segment_not_present
-            .set_handler_fn(segment_not_present_handler)
-            .set_code_selector(cs);
-        idt.stack_segment_fault
-            .set_handler_fn(stack_segment_fault_handler)
-            .set_code_selector(cs);
-        idt.general_protection_fault
-            .set_handler_fn(general_protection_fault_handler)
-            .set_code_selector(cs);
-        idt.page_fault
-            .set_handler_fn(page_fault_handler)
-            .set_code_selector(cs);
-        idt.x87_floating_point
-            .set_handler_fn(x87_floating_point_handler)
-            .set_code_selector(cs);
-        idt.alignment_check
-            .set_handler_fn(alignment_check_handler)
-            .set_code_selector(cs);
-        idt.machine_check
-            .set_handler_fn(machine_check_handler)
-            .set_code_selector(cs);
-        idt.simd_floating_point
-            .set_handler_fn(simd_floating_point_handler)
-            .set_code_selector(cs);
-        idt.virtualization
-            .set_handler_fn(virtualization_handler)
-            .set_code_selector(cs);
-        idt.cp_protection_exception
-            .set_handler_fn(cp_protection_handler)
-            .set_code_selector(cs);
-        idt.hv_injection_exception
-            .set_handler_fn(hv_injection_handler)
-            .set_code_selector(cs);
-        idt.vmm_communication_exception
-            .set_handler_fn(vmm_communication_handler)
-            .set_code_selector(cs);
-        idt.security_exception
-            .set_handler_fn(security_exception_handler)
-            .set_code_selector(cs);
-        idt[TIMER_VECTOR]
-            .set_handler_fn(timer_interrupt_handler)
-            .set_code_selector(cs);
-        idt[KEYBOARD_VECTOR]
-            .set_handler_fn(keyboard_interrupt_handler)
-            .set_code_selector(cs);
-        // Syscall gate (vector 0x80): an INTERRUPT gate, not a trap
-        // gate (see crate::syscall for why — the yield path locks the
-        // same SCHEDULER mutex the timer IRQ takes), DPL 3 so
-        // userspace can invoke it. The handler is the assembly stub
-        // in crate::syscall, not a Rust x86-interrupt function: the
-        // stub needs the trap's general-purpose registers, which the
-        // InterruptStackFrame does not carry.
-        idt[SYSCALL_VECTOR]
-            .set_handler_addr(syscall::syscall_entry_addr())
-            .set_code_selector(cs)
-            .set_privilege_level(PrivilegeLevel::Ring3);
-    }
-    idt
+    crate::audited::x86_64::build_idt(cs)
 }
 
 lazy_static! {
@@ -460,7 +369,7 @@ fn set_kernel_stack_for(scheduler: &Scheduler, id: TaskId) {
 fn switch_to_task(next: TaskId) {
     let pair = {
         let mut scheduler = SCHEDULER.lock();
-        let Some(pair) = (unsafe { scheduler.context_switch(next) }) else {
+        let Some(pair) = crate::audited::context_switch_pointers(&mut scheduler, next) else {
             return;
         };
         if pair.0.is_null() {
@@ -477,9 +386,7 @@ fn switch_to_task(next: TaskId) {
         pair
     };
     let (from, to) = pair;
-    unsafe {
-        switch(from, to);
-    }
+    crate::audited::switch_context(from, to);
 }
 
 /// Voluntary yield (syscall `SYS_YIELD`): switch to the next Ready
@@ -509,7 +416,7 @@ pub fn scheduler_yield() {
             }
             return;
         };
-        let Some(pair) = (unsafe { scheduler.context_switch(next) }) else {
+        let Some(pair) = crate::audited::context_switch_pointers(&mut scheduler, next) else {
             return;
         };
         if pair.0.is_null() {
@@ -521,9 +428,7 @@ pub fn scheduler_yield() {
         pair
     };
     let (from, to) = pair;
-    unsafe {
-        switch(from, to);
-    }
+    crate::audited::switch_context(from, to);
 }
 
 /// Block the current task on IPC (syscall `SYS_MSG_RECV` with an
@@ -561,7 +466,7 @@ pub fn scheduler_block_ipc() {
         let Some(next) = scheduler.pick_next() else {
             return;
         };
-        let Some(pair) = (unsafe { scheduler.context_switch(next) }) else {
+        let Some(pair) = crate::audited::context_switch_pointers(&mut scheduler, next) else {
             return;
         };
         if pair.0.is_null() {
@@ -577,9 +482,7 @@ pub fn scheduler_block_ipc() {
         pair
     };
     let (from, to) = pair;
-    unsafe {
-        switch(from, to);
-    }
+    crate::audited::switch_context(from, to);
 }
 
 /// Wake a task blocked on IPC (`blocked_on` ==
@@ -649,9 +552,7 @@ pub fn exit_current_task(code: i32) {
         (to, current)
     };
     notify_init_of_exit(current.0 as u32, code);
-    unsafe {
-        enter(to);
-    }
+    crate::audited::enter_context(to);
 }
 
 /// Init's pid, once the kernel has loaded it (Batch 13). 0 means
@@ -816,9 +717,11 @@ pub fn init_tasks() {
         // Worker: its own stack, prepared so the first switch() to
         // it rets into worker_entry.
         let stack = Box::leak(Box::new([0u8; tasks::WORKER_STACK_SIZE]));
-        let rsp = unsafe {
-            Task::prepare_stack(stack.as_mut_ptr(), stack.len(), tasks::worker_entry)
-        }
+        let rsp = crate::audited::prepare_task_stack(
+            stack.as_mut_ptr(),
+            stack.len(),
+            tasks::worker_entry,
+        )
         .expect("worker stack too small");
         let top = stack.as_ptr() as u64 + stack.len() as u64;
         let _ = scheduler.add_task("worker", WORKER_PRIORITY, rsp, top, stack.len(), tasks::worker_entry);
@@ -1059,9 +962,9 @@ pub fn switch_to_apic_mode(
     match map_apic_pages(mapper, frame_allocator) {
         Ok(()) => {
             let mut lapic =
-                LocalApic::new(unsafe { VolatileRegWindow::new(LAPIC_BASE as usize) });
+                LocalApic::new(crate::audited::x86_64::apic_reg_window(LAPIC_BASE as usize));
             let mut ioapic =
-                IoApic::new(unsafe { VolatileRegWindow::new(IOAPIC_BASE as usize) });
+                IoApic::new(crate::audited::x86_64::apic_reg_window(IOAPIC_BASE as usize));
             // BSP APIC id 0. Entries stay masked until the switch
             // below unmasks them.
             init_apic(&mut lapic, &mut ioapic, 0);
@@ -1153,16 +1056,16 @@ fn handle_keyboard_irq() {
     keyboard_irq_step(&mut kb);
 }
 
-extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
+pub(crate) extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
     handle_timer_irq();
 }
 
-extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStackFrame) {
+pub(crate) extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStackFrame) {
     handle_keyboard_irq();
     send_eoi(KEYBOARD_VECTOR);
 }
 
-extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
+pub(crate) extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
     println!("EXCEPTION: BREAKPOINT\n{:#?}", stack_frame);
 }
 
@@ -1254,7 +1157,7 @@ fn report_exception(name: &str, error_code: Option<u64>, stack_frame: &Interrupt
 /// pushes no error code: report it and halt.
 macro_rules! exception_handler {
     ($name:ident, $label:expr) => {
-        extern "x86-interrupt" fn $name(stack_frame: InterruptStackFrame) {
+        pub(crate) extern "x86-interrupt" fn $name(stack_frame: InterruptStackFrame) {
             report_exception($label, None, &stack_frame);
         }
     };
@@ -1264,7 +1167,7 @@ macro_rules! exception_handler {
 /// pushes an error code: report it (with the code) and halt.
 macro_rules! exception_handler_with_err_code {
     ($name:ident, $label:expr) => {
-        extern "x86-interrupt" fn $name(stack_frame: InterruptStackFrame, error_code: u64) {
+        pub(crate) extern "x86-interrupt" fn $name(stack_frame: InterruptStackFrame, error_code: u64) {
             report_exception($label, Some(error_code), &stack_frame);
         }
     };
@@ -1290,11 +1193,11 @@ exception_handler_with_err_code!(cp_protection_handler, "CONTROL PROTECTION");
 exception_handler_with_err_code!(vmm_communication_handler, "VMM COMMUNICATION");
 exception_handler_with_err_code!(security_exception_handler, "SECURITY EXCEPTION");
 
-extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame) -> ! {
+pub(crate) extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame) -> ! {
     report_exception("MACHINE CHECK", None, &stack_frame);
 }
 
-extern "x86-interrupt" fn general_protection_fault_handler(
+pub(crate) extern "x86-interrupt" fn general_protection_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
@@ -1333,14 +1236,14 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     hlt_loop();
 }
 
-extern "x86-interrupt" fn double_fault_handler(
+pub(crate) extern "x86-interrupt" fn double_fault_handler(
     stack_frame: InterruptStackFrame,
     _error_code: u64,
 ) -> ! {
     panic!("EXCEPTION: DOUBLE FAULT\n{:#?}", stack_frame);
 }
 
-extern "x86-interrupt" fn page_fault_handler(
+pub(crate) extern "x86-interrupt" fn page_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
@@ -1377,7 +1280,7 @@ extern "x86-interrupt" fn page_fault_handler(
 mod tests {
     use super::*;
     use rustos_interrupts::{KeyboardIrq, MockPorts, TimerIrq};
-    use rustos_scheduler::{Scheduler, Task, TaskId, TaskState};
+    use rustos_scheduler::{Scheduler, TaskId, TaskState};
 
     /// Serializes the two notify tests below: INIT_PID and the
     /// global MAILBOXES table are process-wide statics, so two
@@ -1395,7 +1298,7 @@ mod tests {
         let mut ids = Vec::new();
         for name in ["a", "b"] {
             let buf = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 8192]));
-            let rsp = unsafe { Task::prepare_stack(buf.as_mut_ptr(), buf.len(), idle_entry) }
+            let rsp = crate::audited::prepare_task_stack(buf.as_mut_ptr(), buf.len(), idle_entry)
                 .expect("stack");
             let top = buf.as_ptr() as u64 + buf.len() as u64;
             ids.push(sched.add_task(name, 5, rsp, top, buf.len(), idle_entry));
@@ -1423,7 +1326,7 @@ mod tests {
             ("hello", 5u8),
         ] {
             let buf = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 8192]));
-            let rsp = unsafe { Task::prepare_stack(buf.as_mut_ptr(), buf.len(), idle_entry) }
+            let rsp = crate::audited::prepare_task_stack(buf.as_mut_ptr(), buf.len(), idle_entry)
                 .expect("stack");
             let top = buf.as_ptr() as u64 + buf.len() as u64;
             ids.push(sched.add_task(name, prio, rsp, top, buf.len(), idle_entry));
@@ -1505,7 +1408,7 @@ mod tests {
         assert_eq!(sched.current_id(), Some(a));
         let next = sched.pick_next().expect("b is Ready");
         assert_eq!(next, b);
-        let (from, to) = unsafe { sched.context_switch(next) }.expect("pointers");
+        let (from, to) = crate::audited::context_switch_pointers(&mut sched, next).expect("pointers");
         assert!(!from.is_null());
         assert!(!to.is_null());
         sched.switch_to(next);

@@ -4,7 +4,7 @@
 //! The entry asm (`riscv_trap_entry`, in the binary crate — the
 //! linker must definitely pull it in, like `_start`) saves all 32
 //! registers into the `sscratch` trap frame and calls
-//! [`riscv_trap_handler`] with the frame pointer. This module is the
+//! `riscv_trap_handler` with the frame pointer. This module is the
 //! Rust half: read `scause`, dispatch through the pure
 //! [`dispatch_trap`](super::frame::dispatch_trap) (see `frame.rs`),
 //! and act:
@@ -67,36 +67,17 @@ use super::cadence::should_tick_print;
 use super::console;
 use super::frame::{dispatch_trap, RiscvTrapFrame, TrapOutcome};
 use super::plic::{RiscvInterruptController, IRQ_UART0};
-use super::smp::MAX_HARTS;
 use super::tasks::{current_hart, scheduler, switch_to_task, TOTAL_TICKS};
 use super::timer::RiscvTimer;
 use super::RiscvCpu;
 use crate::riscv_println;
 use rustos_hal::Cpu;
 
-// The trap entry, defined by the binary crate's assembly (see
-// `src/riscv_entry.rs`): the linker pulls it in because this
-// module references it.
-#[cfg(target_arch = "riscv64")]
-unsafe extern "C" {
-    fn riscv_trap_entry();
-}
-
-/// The per-hart trap frames: what `sscratch` points at before
-/// any task exists on that hart (the boot context's frame — each
-/// hart's idle task keeps using its own, see `tasks.rs`). One
-/// frame per hart (Phase 8): a single static was correct while
-/// only hart 0 trapped, but two harts sharing one frame would
-/// save one's registers over the other's. Statics in BSS,
-/// zero-initialised.
-pub static mut HART_TRAP_FRAMES: [RiscvTrapFrame; MAX_HARTS] =
-    [RiscvTrapFrame::new(); MAX_HARTS];
-
 /// The trap frame for `hart` (its idle task's frame — the
-/// `sscratch` value that hart's boot context runs with).
+/// `sscratch` value that hart's boot context runs with). The
+/// frames themselves live in the audited layer.
 pub fn hart_trap_frame(hart: usize) -> *mut RiscvTrapFrame {
-    let hart = hart.min(MAX_HARTS - 1);
-    unsafe { core::ptr::addr_of_mut!(HART_TRAP_FRAMES).cast::<RiscvTrapFrame>().add(hart) }
+    crate::audited::riscv64::hart_trap_frame(hart)
 }
 
 /// The PLIC, once the boot code has created it. `None` until
@@ -122,10 +103,8 @@ pub const MAX_EXTERNAL_CLAIMS_PER_ENTRY: usize = 16;
 pub fn install_trap_entry() -> usize {
     #[cfg(target_arch = "riscv64")]
     {
-        let addr = riscv_trap_entry as *const () as usize;
-        unsafe {
-            core::arch::asm!("csrw stvec, {}", in(reg) addr);
-        }
+        let addr = crate::audited::riscv64::trap_entry_addr();
+        crate::audited::riscv64::write_stvec(addr);
         addr
     }
     #[cfg(not(target_arch = "riscv64"))]
@@ -146,15 +125,11 @@ pub fn install_trap_entry() -> usize {
 /// clobbered `tp` as a scratch register.
 pub fn set_hart_sscratch(hart: usize) {
     let addr = hart_trap_frame(hart) as usize;
-    unsafe {
-        (*hart_trap_frame(hart)).hart_id = hart.min(MAX_HARTS - 1);
-    }
+    crate::audited::riscv64::set_trap_frame_hart_id(hart_trap_frame(hart), hart);
     // Host: no `sscratch` register; the frame's `hart_id` is the
     // part the host twin observes.
     #[cfg(target_arch = "riscv64")]
-    unsafe {
-        core::arch::asm!("csrw sscratch, {}", in(reg) addr);
-    }
+    crate::audited::riscv64::write_sscratch(addr);
     #[cfg(not(target_arch = "riscv64"))]
     let _ = addr;
 }
@@ -181,9 +156,7 @@ pub fn enable_interrupts() {
     {
         // sie bits: STIE = 1<<5, SEIE = 1<<9.
         const SIE_MASK: usize = (1 << 5) | (1 << 9);
-        unsafe {
-            core::arch::asm!("csrs sie, {}", in(reg) SIE_MASK);
-        }
+        crate::audited::riscv64::set_sie_mask(SIE_MASK);
     }
     RiscvCpu::enable_interrupts();
 }
@@ -198,9 +171,7 @@ pub fn enable_timer_interrupt() {
     {
         // sie bit: STIE = 1<<5.
         const SIE_MASK: usize = 1 << 5;
-        unsafe {
-            core::arch::asm!("csrs sie, {}", in(reg) SIE_MASK);
-        }
+        crate::audited::riscv64::set_sie_mask(SIE_MASK);
     }
     RiscvCpu::enable_interrupts();
 }
@@ -241,11 +212,7 @@ pub fn enable_plic_irq(irq: u32) {
 fn read_scause() -> usize {
     #[cfg(target_arch = "riscv64")]
     {
-        let cause: usize;
-        unsafe {
-            core::arch::asm!("csrr {}, scause", out(reg) cause);
-        }
-        cause
+        crate::audited::riscv64::read_scause()
     }
     #[cfg(not(target_arch = "riscv64"))]
     {
@@ -279,11 +246,7 @@ fn set_sscratch_for_test(frame: *mut RiscvTrapFrame) {
 fn read_sscratch_frame() -> *mut RiscvTrapFrame {
     #[cfg(target_arch = "riscv64")]
     {
-        let ptr: usize;
-        unsafe {
-            core::arch::asm!("csrr {}, sscratch", out(reg) ptr);
-        }
-        ptr as *mut RiscvTrapFrame
+        crate::audited::riscv64::read_sscratch() as *mut RiscvTrapFrame
     }
     #[cfg(not(target_arch = "riscv64"))]
     {
@@ -329,13 +292,10 @@ fn resolve_trap_frame(_slot: *mut RiscvTrapFrame) -> Option<*mut RiscvTrapFrame>
 /// asm, which restores the frame and `sret`s — possibly into
 /// another task, if the tick preempted this one.
 ///
-/// # Safety
-///
-/// `frame` must point at a valid, writable `RiscvTrapFrame` (the
-/// one `sscratch` held on entry). Only the assembly entry calls
-/// this, with exactly that pointer.
-#[no_mangle]
-pub unsafe extern "C" fn riscv_trap_handler(frame: *mut RiscvTrapFrame) {
+/// Only the assembly entry calls this, with the valid, writable
+/// frame `sscratch` held on entry. The function is not public:
+/// no Rust caller can reach it with a fabricated pointer.
+pub(crate) extern "C" fn riscv_trap_handler_impl(frame: *mut RiscvTrapFrame) {
     // Fix round 11: the entry asm always passes a real frame,
     // but a null here would be dereferenced blindly below — a
     // NULL `sscratch` (the same failure class as the boot24
@@ -349,7 +309,7 @@ pub unsafe extern "C" fn riscv_trap_handler(frame: *mut RiscvTrapFrame) {
         );
         RiscvCpu::halt();
     }
-    let frame = unsafe { &mut *frame };
+    let frame = crate::audited::riscv64::trap_frame_mut(frame);
     let scause = read_scause();
     match dispatch_trap(frame, scause) {
         TrapOutcome::Timer => handle_timer(),
@@ -401,7 +361,7 @@ fn handle_ecall(frame: &mut RiscvTrapFrame) {
         );
         RiscvCpu::halt();
     };
-    unsafe { &mut *frame_ptr }.set_syscall_return(ret as usize);
+    crate::audited::riscv64::trap_frame_mut(frame_ptr).set_syscall_return(ret as usize);
 }
 
 /// A fault (page fault 12/13/15, or an unknown exception) — from
@@ -831,9 +791,8 @@ mod tests {
         );
         // The recovered pointer is usable: the return store lands
         // in the real frame's a0, not through NULL.
-        unsafe {
-            (*recovered.expect("recovered a frame")).set_syscall_return(9);
-        }
+        crate::audited::riscv64::trap_frame_mut(recovered.expect("recovered a frame"))
+            .set_syscall_return(9);
         assert_eq!(frame.regs[10], 9);
         // A non-null slot is ignored the same way: the recovery
         // is authoritative from `sscratch`, not from the slot.

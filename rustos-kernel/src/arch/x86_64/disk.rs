@@ -40,20 +40,12 @@
 use rustos_nic::pci::{enumerate_bus0, PciConfig, PciConfigSpace, OFF_COMMAND};
 use rustos_nic::ports::RealPorts;
 use rustos_nic::BarKind;
-use rustos_storage::ahci::{AhciHba, Mmio};
-use rustos_storage::ahci_disk::{AhciDisk, AhciDma};
+use rustos_storage::ahci::AhciHba;
+use rustos_storage::ahci_disk::AhciDisk;
 use rustos_storage::block::{BlockDevice, BlockError};
 use rustos_storage::partition::{find_partition, parse_gpt, PartitionKind};
 use rustos_storage::SECTOR_SIZE;
-use x86_64::structures::paging::{FrameAllocator, OffsetPageTable, PhysFrame, Size4KiB};
-
-/// One 4 KiB frame, held for the disk's lifetime.
-struct DmaFrame {
-    /// Virtual address (through the physical-memory offset).
-    virt: *mut u8,
-    /// Physical address (what the HBA is programmed with).
-    phys: u64,
-}
+use x86_64::structures::paging::{FrameAllocator, OffsetPageTable, Size4KiB};
 
 /// What `mount_disk` found, for the boot line.
 #[derive(Debug, Clone, Copy)]
@@ -112,131 +104,13 @@ impl From<rustos_fs::reader::FsError> for DiskError {
 }
 
 /// MMIO over the ABAR page, mapped identity by
-/// [`crate::memory::map_mmio_page`].
-struct PhysMmio {
-    base: *mut u8,
-}
+/// [`crate::memory::map_mmio_page`]. The audited layer owns the
+/// raw accesses.
+type PhysMmio = crate::audited::Mmio32;
 
-impl PhysMmio {
-    /// `base` is the ABAR physical address (== its virtual
-    /// address after the identity map).
-    ///
-    /// # Safety
-    ///
-    /// The caller must have mapped the page at `base` as MMIO.
-    unsafe fn new(base: u64) -> Self {
-        Self { base: base as *mut u8 }
-    }
-}
-
-impl Mmio for PhysMmio {
-    fn read_u32(&mut self, offset: u32) -> u32 {
-        // SAFETY: the ABAR page is mapped MMIO; the offset is a
-        // dword register inside it (the HBA layout bounds offsets
-        // to the 4 KiB page — see `rustos-storage/src/ahci.rs`).
-        unsafe { (self.base.add(offset as usize) as *const u32).read_volatile() }
-    }
-
-    fn write_u32(&mut self, offset: u32, value: u32) {
-        // SAFETY: as above; volatile so the write reaches the
-        // device and is never elided or reordered by the compiler.
-        unsafe { (self.base.add(offset as usize) as *mut u32).write_volatile(value) }
-    }
-}
-
-// SAFETY: the ABAR page is mapped once at mount and only touched
-// through this struct, behind the `DISK_FS` mutex — and the
-// kernel runs on one CPU, with the syscall path that uses it
-// holding interrupts off. The pointer never escapes the driver.
-unsafe impl Send for PhysMmio {}
-
-/// The AHCI DMA buffers: four frames from the boot frame
-/// allocator, one each for the command list (1 KiB), the FIS
-/// area (256 B), the command table (256 B), and the 4 KiB data
-/// staging buffer. A whole frame each is wasteful on paper (the
-/// FIS and table use a fraction of theirs) and exactly right in
-/// practice: every buffer is page-aligned, so the HBA's
-/// alignment checks pass without carving one page into pieces.
-///
-/// The frames are held for the disk's lifetime — the HBA keeps
-/// their physical addresses in its port registers, so they must
-/// never be handed back to the allocator.
-struct KernelDma {
-    cmd_list: DmaFrame,
-    fis: DmaFrame,
-    cmd_table: DmaFrame,
-    data: DmaFrame,
-}
-
-impl KernelDma {
-    /// Allocate the four frames. `phys_mem_offset` is the
-    /// bootloader's physical-memory offset: the frames are
-    /// already mapped at `phys + offset`, so no mapper calls.
-    fn new(
-        frame_allocator: &mut impl FrameAllocator<Size4KiB>,
-        phys_mem_offset: u64,
-    ) -> Result<Self, DiskError> {
-        // A closure cannot take `impl Trait` parameters, so the
-        // frame taker is a `dyn` closure over the allocator.
-        let alloc =
-            |fa: &mut dyn FrameAllocator<Size4KiB>| -> Result<DmaFrame, DiskError> {
-                let frame: PhysFrame =
-                    fa.allocate_frame().ok_or(DiskError::OutOfMemory)?;
-                let phys = frame.start_address().as_u64();
-                Ok(DmaFrame {
-                    virt: (phys_mem_offset + phys) as *mut u8,
-                    phys,
-                })
-            };
-        Ok(Self {
-            cmd_list: alloc(frame_allocator)?,
-            fis: alloc(frame_allocator)?,
-            cmd_table: alloc(frame_allocator)?,
-            data: alloc(frame_allocator)?,
-        })
-    }
-
-    /// The frame's bytes as a mutable slice.
-    ///
-    /// # Safety
-    ///
-    /// The frame is owned by this struct and mapped writable;
-    /// the slice borrows it for the caller's use only (the HBA
-    /// reads/writes it too, but only while a command runs — and
-    /// the driver never holds a slice across a command).
-    unsafe fn slice(frame: &mut DmaFrame) -> &mut [u8] {
-        core::slice::from_raw_parts_mut(frame.virt, 4096)
-    }
-}
-
-impl AhciDma for KernelDma {
-    fn command_list(&mut self) -> (&mut [u8], u64) {
-        // SAFETY: the frame is owned by self; the slice lives
-        // only for this call (see `KernelDma::slice`).
-        let phys = self.cmd_list.phys;
-        (unsafe { Self::slice(&mut self.cmd_list) }, phys)
-    }
-
-    fn fis(&mut self) -> (&mut [u8], u64) {
-        let phys = self.fis.phys;
-        (unsafe { Self::slice(&mut self.fis) }, phys)
-    }
-
-    fn command_table(&mut self) -> (&mut [u8], u64) {
-        let phys = self.cmd_table.phys;
-        (unsafe { Self::slice(&mut self.cmd_table) }, phys)
-    }
-
-    fn data_buffer(&mut self) -> (&mut [u8], u64) {
-        let phys = self.data.phys;
-        (unsafe { Self::slice(&mut self.data) }, phys)
-    }
-}
-
-// SAFETY: as for `PhysMmio` — the frames are owned by this struct,
-// mapped once at mount, and only touched through the driver behind
-// the `DISK_FS` mutex on one CPU. The pointers never escape it.
-unsafe impl Send for KernelDma {}
+/// The AHCI DMA buffers (audited layer: four boot-allocator
+/// frames held for the disk's lifetime).
+use crate::audited::x86_64::KernelDma;
 
 /// Find the SATA controller on bus 0, bring up its first active
 /// port, and mount the RUSTFS partition as the writable root fs.
@@ -272,8 +146,8 @@ pub fn mount_disk(
     // One page: the ABAR is a 4 KiB register block by spec.
     crate::memory::map_mmio_page(mapper, frame_allocator, abar)
         .map_err(|_| DiskError::MapFailed)?;
-    // SAFETY: the page was just mapped as MMIO above.
-    let mmio = unsafe { PhysMmio::new(abar) };
+    // The page was just mapped as MMIO above.
+    let mmio = PhysMmio::mapped(abar);
     let mut hba = AhciHba::new(mmio);
     // The first active port with a SATA device — port 0 on
     // QEMU's q35, where the boot disk lives.
@@ -282,7 +156,7 @@ pub fn mount_disk(
         .into_iter()
         .find(|&p| hba.port_type(p) == rustos_storage::ahci::PortType::Sata)
         .ok_or(DiskError::NoDevice)?;
-    let dma = KernelDma::new(frame_allocator, phys_mem_offset)?;
+    let dma = KernelDma::new(frame_allocator, phys_mem_offset).ok_or(DiskError::OutOfMemory)?;
     let mut disk = AhciDisk::new(hba, dma, port)?;
     let sectors = disk.sector_count();
     // GPT: the first 34 sectors hold the protective MBR, the

@@ -100,8 +100,7 @@ fn load_userspace_program(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn riscv_kernel_main(hart_id: usize, dtb_ptr: usize) -> ! {
+pub(crate) extern "C" fn riscv_kernel_main_impl(hart_id: usize, dtb_ptr: usize) -> ! {
     // Interrupts off first: nothing below may be preempted until
     // traps / timer / tasks are all wired (the timer IRQ takes the
     // same SCHEDULER lock `init_tasks` holds).

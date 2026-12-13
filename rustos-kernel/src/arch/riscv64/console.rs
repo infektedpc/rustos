@@ -90,17 +90,14 @@ pub fn write_byte(byte: u8) {
 /// (a million polls): a UART with no clock or a wrong divisor never
 /// sets THRE, and the boot must not hang on it.
 fn uart_write_byte(byte: u8) {
-    unsafe {
-        let lsr = (UART0_BASE + UART_LSR) as *const u8;
-        let mut spins = 0u32;
-        while core::ptr::read_volatile(lsr) & UART_LSR_THRE == 0 {
-            spins += 1;
-            if spins > 1_000_000 {
-                return;
-            }
+    let mut spins = 0u32;
+    while crate::audited::mmio_read_u8(UART0_BASE, UART_LSR) & UART_LSR_THRE == 0 {
+        spins += 1;
+        if spins > 1_000_000 {
+            return;
         }
-        core::ptr::write_volatile((UART0_BASE + UART_THR) as *mut u8, byte);
     }
+    crate::audited::mmio_write_u8(UART0_BASE, UART_THR, byte);
 }
 
 /// Write one byte to the console, taking [`PRINT_LOCK`] (Phase 8):
@@ -126,9 +123,7 @@ pub fn write_byte_locked(byte: u8) {
 /// PLIC enable for IRQ 10 alone is not enough, the UART itself must
 /// ask for the interrupt.
 pub fn enable_rx_interrupt() {
-    unsafe {
-        core::ptr::write_volatile((UART0_BASE + UART_IER) as *mut u8, UART_IER_RDA);
-    }
+    crate::audited::mmio_write_u8(UART0_BASE, UART_IER, UART_IER_RDA);
 }
 
 /// The input ring (Phase 4): keystrokes the PLIC UART handler
@@ -167,18 +162,14 @@ pub fn read_input(buf: &mut [u8]) -> usize {
 pub fn drain_rx() -> usize {
     let live = super::interrupts::has_live_user_task();
     let mut n = 0usize;
-    unsafe {
-        let lsr = (UART0_BASE + UART_LSR) as *const u8;
-        let rbr = (UART0_BASE + UART_RBR) as *const u8;
-        while n < 64 && core::ptr::read_volatile(lsr) & UART_LSR_DR != 0 {
-            let b = core::ptr::read_volatile(rbr);
-            if live {
-                INPUT.lock().push(b);
-            } else {
-                write_byte_locked(b);
-            }
-            n += 1;
+    while n < 64 && crate::audited::mmio_read_u8(UART0_BASE, UART_LSR) & UART_LSR_DR != 0 {
+        let b = crate::audited::mmio_read_u8(UART0_BASE, UART_RBR);
+        if live {
+            INPUT.lock().push(b);
+        } else {
+            write_byte_locked(b);
         }
+        n += 1;
     }
     n
 }

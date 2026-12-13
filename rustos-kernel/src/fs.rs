@@ -101,6 +101,14 @@ pub fn install_ramdisk(src: &[u8]) -> Result<usize, FsError> {
     Ok(files)
 }
 
+/// Install the bootloader's ramdisk image as the read-only root
+/// fs. `addr`/`len` are the `BootInfo` ramdisk fields; the image
+/// is copied into kernel-owned heap by [`install_ramdisk`], so
+/// the bootloader mapping is not retained.
+pub fn install_bootloader_ramdisk(addr: u64, len: usize) -> Result<usize, FsError> {
+    install_ramdisk(crate::audited::bootloader_ramdisk_slice(addr, len))
+}
+
 /// Count the regular files in an image: every inode whose type is
 /// `FILE_TYPE_FILE`. The superblock is parsed first, so a bad image
 /// errors here, before anything is installed.

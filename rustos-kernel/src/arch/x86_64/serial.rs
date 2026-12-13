@@ -52,7 +52,7 @@ pub fn echo_for(byte: u8) -> Echo {
 lazy_static! {
     /// The kernel's global serial port.
     pub static ref SERIAL1: Mutex<SerialPort> = {
-        let mut serial_port = unsafe { SerialPort::new(SERIAL_PORT_COM1) };
+        let mut serial_port = crate::audited::x86_64::com1_serial_port(SERIAL_PORT_COM1);
         serial_port.init();
         Mutex::new(serial_port)
     };

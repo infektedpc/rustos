@@ -15,14 +15,9 @@ use linked_list_allocator::LockedHeap;
 #[global_allocator]
 static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
-extern "C" {
-    static __heap_start: u8;
-    static __heap_end: u8;
-}
-
 /// The heap's address range, from the linker script.
 pub fn heap_range() -> (usize, usize) {
-    unsafe { (&__heap_start as *const u8 as usize, &__heap_end as *const u8 as usize) }
+    crate::audited::riscv64::heap_range()
 }
 
 /// Initialise the global allocator over the linker-script heap.
@@ -31,10 +26,5 @@ pub fn heap_range() -> (usize, usize) {
 /// parse (the DTB lives at the top of RAM, far above the heap, but
 /// the parse must complete before any heap use anyway).
 pub fn init_heap() -> usize {
-    let (start, end) = heap_range();
-    let size = end - start;
-    unsafe {
-        ALLOCATOR.lock().init(start as *mut u8, size);
-    }
-    size
+    crate::audited::riscv64::init_heap(&ALLOCATOR)
 }

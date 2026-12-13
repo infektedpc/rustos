@@ -68,7 +68,7 @@ use rustos_scheduler::task::TaskId;
 use spin::Mutex;
 use x86_64::structures::paging::mapper::{FlagUpdateError, MapToError};
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, Size4KiB,
+    FrameAllocator, OffsetPageTable, Page, PageTableFlags, Size4KiB,
 };
 use x86_64::VirtAddr;
 
@@ -439,9 +439,7 @@ fn protect_segment_pages(
     for &page_start in mapped {
         let flags = page_flags_for_segments(segments, page_start);
         let page: Page<Size4KiB> = Page::containing_address(VirtAddr::new(page_start));
-        unsafe {
-            mapper.update_flags(page, flags)?.flush();
-        }
+        crate::audited::x86_64::update_page_flags(mapper, page, flags)?.flush();
     }
     Ok(())
 }
@@ -499,9 +497,7 @@ fn map_user_page(
     let frame = allocator
         .allocate_frame()
         .ok_or(LoadError::FrameAllocationFailed)?;
-    unsafe {
-        mapper.map_to(page, frame, flags, allocator)?.flush();
-    }
+    crate::audited::x86_64::map_page(mapper, page, frame, flags, allocator)?.flush();
     mapped.push(page_start);
     Ok(())
 }
@@ -545,12 +541,13 @@ fn load_segment(
         page += 0x1000;
     }
     // File bytes, then the zero-filled BSS tail.
-    let file_start = seg.offset as usize;
-    let dest = seg.vaddr as *mut u8;
-    unsafe {
-        core::ptr::copy_nonoverlapping(file.as_ptr().add(file_start), dest, seg.filesz as usize);
-        core::ptr::write_bytes(dest.add(seg.filesz as usize), 0, seg.bss_size() as usize);
-    }
+    crate::audited::copy_segment_and_zero_bss(
+        file,
+        seg.offset as usize,
+        seg.vaddr,
+        seg.filesz as usize,
+        seg.bss_size() as usize,
+    );
     Ok(())
 }
 
@@ -651,9 +648,7 @@ pub fn load_user_program(
     // module docs). The program's _start reads it from [rsp].
     let user_rsp = layout.stack_top - START_INFO_OFFSET;
     let info = StartInfo::new(layout.heap_base as *mut u8, layout.heap_size);
-    unsafe {
-        core::ptr::write(user_rsp as *mut StartInfo, info);
-    }
+    crate::audited::write_start_info(user_rsp, info);
     Ok(LoadedUserProgram {
         entry: parsed.entry_point,
         user_rsp,

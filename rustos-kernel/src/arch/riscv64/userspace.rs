@@ -93,18 +93,13 @@ pub static INIT_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init"));
 pub static COMPOSITOR_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/compositor"));
 pub static TERMINAL_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/terminal"));
 
-/// `sstatus.SUM` (bit 18): S-mode may access user pages.
-const SSTATUS_SUM: usize = 1 << 18;
-
 /// Set `sstatus.SUM` (see the module docs). Idempotent — called
 /// once at boot before any load, and again at the top of the
 /// loader, so a load never runs with `SUM` clear. A trap never
 /// changes `SUM`, and the user entry `sstatus` carries it, so the
 /// bit stays set from here on.
 pub fn enable_sum() {
-    unsafe {
-        core::arch::asm!("csrs sstatus, {}", in(reg) SSTATUS_SUM);
-    }
+    crate::audited::riscv64::enable_sum();
 }
 
 /// A loaded program: the entry point and the initial user stack
@@ -364,25 +359,22 @@ pub fn load_user_program(elf: &[u8], layout: &UserLayout) -> Result<LoadedUserPr
     load_satp(root);
     for seg in &parsed.segments {
         let src = &elf[seg.offset as usize..(seg.offset + seg.filesz) as usize];
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), seg.vaddr as *mut u8, src.len());
-            core::ptr::write_bytes(
-                (seg.vaddr + seg.filesz) as *mut u8,
-                0,
-                (seg.memsz - seg.filesz) as usize,
-            );
-        }
+        crate::audited::copy_segment_and_zero_bss(
+            src,
+            0,
+            seg.vaddr,
+            src.len(),
+            (seg.memsz - seg.filesz) as usize,
+        );
     }
     // The StartInfo on the initial user stack: riscv `sp` is
     // `stack_top - 16` (16-byte aligned — see
     // `layout::START_INFO_OFFSET`).
     let user_rsp = layout.stack_top - START_INFO_OFFSET;
-    unsafe {
-        core::ptr::write(
-            user_rsp as *mut StartInfo,
-            StartInfo::new(layout.heap_base as *mut u8, layout.heap_size),
-        );
-    }
+    crate::audited::write_start_info(
+        user_rsp,
+        StartInfo::new(layout.heap_base as *mut u8, layout.heap_size),
+    );
     load_satp_value(prev_satp);
 
     // Protect phase: each segment page gets the union of the

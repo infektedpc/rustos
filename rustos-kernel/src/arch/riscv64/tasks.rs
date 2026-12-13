@@ -44,14 +44,13 @@
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use alloc::boxed::Box;
 use lazy_static::lazy_static;
 use rustos_hal::Cpu;
-use rustos_scheduler::{switch, Scheduler, Task, TaskId};
+use rustos_scheduler::{Scheduler, Task, TaskId};
 use spin::Mutex;
 
 use super::cadence::should_periodic_print;
-use super::frame::{KERNEL_ENTRY_SSTATUS, RiscvTrapFrame, TRAP_FRAME_SIZE};
+use super::frame::{KERNEL_ENTRY_SSTATUS, TRAP_FRAME_SIZE};
 use super::smp::MAX_HARTS;
 use super::trap::hart_trap_frame;
 use super::RiscvCpu;
@@ -215,7 +214,7 @@ fn init_hart_tasks(hart: usize) {
         // SPIE|SPP(S)|SUM, not 0. Fixes nothing alone — the riscv
         // `switch()`/`enter()` asm re-enabling SIE is the real
         // fix — see `KERNEL_ENTRY_SSTATUS`.
-        unsafe { (*hart_trap_frame(hart)).sstatus = KERNEL_ENTRY_SSTATUS };
+        crate::audited::riscv64::set_trap_frame_sstatus(hart_trap_frame(hart), KERNEL_ENTRY_SSTATUS);
         scheduler.add_existing(idle);
 
         // Two workers, each with its own heap buffer.
@@ -272,15 +271,15 @@ fn create_worker(
     // read back as 0 and the next store faulted at address 0x1b0.
     // `new_zeroed` allocates the zeroed buffer directly on the
     // heap — nothing large ever lives on the stack here anymore.
-    // (`new_zeroed` initializes every byte, so `assume_init` is
-    // sound; the `unsafe` is the API's requirement, not a risk.)
-    let buf = Box::leak(unsafe { Box::<AlignedBuf>::new_zeroed().assume_init() });
+    // The audited helper allocates the zeroed buffer directly on
+    // the heap; nothing large ever lives on the stack here.
+    let buf = crate::audited::leak_zeroed_task_buffer::<AlignedBuf>();
     let base = buf.0.as_mut_ptr();
     // The trap frame lives at the bottom of the buffer (the lowest
     // 304 bytes); the usable stack is the 16 KiB above it.
     let frame_ptr = base as usize;
-    let stack_ptr = unsafe { base.add(TRAP_FRAME_SIZE) };
-    let sp = unsafe { Task::prepare_stack(stack_ptr, WORKER_STACK_SIZE, entry) }
+    let stack_ptr = crate::audited::task_stack_above_trap_frame(base, TRAP_FRAME_SIZE);
+    let sp = crate::audited::prepare_task_stack(stack_ptr, WORKER_STACK_SIZE, entry)
         .expect("worker stack too small");
     let top = frame_ptr as u64 + (WORKER_STACK_SIZE + TRAP_FRAME_SIZE) as u64;
     let task = Task::new(id, name, KERNEL_PRIORITY, sp, top, WORKER_STACK_SIZE, entry);
@@ -299,10 +298,7 @@ fn create_worker(
     // runs with `tp` = this hart's id even when userspace has
     // clobbered `tp` (workers never run userspace, but their
     // frames take timer traps — the same discipline, one place).
-    unsafe {
-        (*(frame_ptr as *mut RiscvTrapFrame)).sstatus = KERNEL_ENTRY_SSTATUS;
-        (*(frame_ptr as *mut RiscvTrapFrame)).hart_id = hart.min(MAX_HARTS - 1);
-    }
+    crate::audited::riscv64::init_task_trap_frame(frame_ptr, KERNEL_ENTRY_SSTATUS, hart);
     scheduler.add_existing(task);
 }
 
@@ -324,7 +320,7 @@ fn create_worker(
 pub fn switch_to_task(next: TaskId) {
     let (pair, satp_root) = {
         let mut scheduler = scheduler().lock();
-        let Some(pair) = (unsafe { scheduler.context_switch(next) }) else {
+        let Some(pair) = crate::audited::context_switch_pointers(&mut scheduler, next) else {
             return;
         };
         if pair.0.is_null() {
@@ -338,16 +334,14 @@ pub fn switch_to_task(next: TaskId) {
         // has no `satp_root` field and no host switch runs
         // (`load_task_satp` is a host no-op anyway).
         #[cfg(target_arch = "riscv64")]
-        let satp_root = unsafe { (*pair.1).satp_root };
+        let satp_root = crate::audited::riscv64::context_satp_root(pair.1);
         #[cfg(not(target_arch = "riscv64"))]
         let satp_root = 0u64;
         (pair, satp_root)
     };
     let (from, to) = pair;
     load_task_satp(satp_root);
-    unsafe {
-        switch(from, to);
-    }
+    crate::audited::switch_context(from, to);
 }
 
 /// The `satp` root for a task whose context carries `task_root`:
@@ -400,14 +394,9 @@ pub fn load_task_satp(_task_root: u64) {}
 /// function). It exists so `Task::new` has an entry to record.
 fn idle_entry() {
     loop {
-        // Host: no `wfi` instruction; never called on the host
+        // Host: the audited wait spins; never called on the host
         // anyway (the idle task is never switched to there).
-        #[cfg(target_arch = "riscv64")]
-        unsafe {
-            core::arch::asm!("wfi");
-        }
-        #[cfg(not(target_arch = "riscv64"))]
-        core::hint::spin_loop();
+        crate::audited::riscv64::wait_for_interrupt();
     }
 }
 
@@ -430,9 +419,7 @@ pub fn idle_loop() -> ! {
 pub fn secondary_idle_loop(hart: usize) -> ! {
     let mut last_printed = 0u64;
     loop {
-        unsafe {
-            core::arch::asm!("wfi");
-        }
+        crate::audited::riscv64::wait_for_interrupt();
         let ticks = TOTAL_TICKS.load(Ordering::Relaxed);
         if should_periodic_print(ticks, last_printed) {
             last_printed = ticks;
@@ -449,9 +436,7 @@ pub fn secondary_idle_loop(hart: usize) -> ! {
 fn idle_loop_for(hart: usize) -> ! {
     let mut last_printed = 0u64;
     loop {
-        unsafe {
-            core::arch::asm!("wfi");
-        }
+        crate::audited::riscv64::wait_for_interrupt();
         let ticks = TOTAL_TICKS.load(Ordering::Relaxed);
         if should_periodic_print(ticks, last_printed) {
             last_printed = ticks;

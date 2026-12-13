@@ -94,23 +94,7 @@ pub const ERR_ALREADY_STOPPED: isize = -8;
 /// way S-mode reaches the firmware, and it is allowed from S-mode
 /// (unlike `mret` or M-mode CSRs).
 pub fn sbi_call(eid: usize, fid: usize, arg0: usize, arg1: usize, arg2: usize) -> (isize, usize) {
-    let error: isize;
-    let value: usize;
-    unsafe {
-        core::arch::asm!(
-            "ecall",
-            inlateout("a0") arg0 => error,
-            inlateout("a1") arg1 => value,
-            in("a2") arg2,
-            in("a3") 0,
-            in("a4") 0,
-            in("a5") 0,
-            in("a6") fid,
-            in("a7") eid,
-            options(nostack),
-        );
-    }
-    (error, value)
+    crate::audited::riscv64::sbi_call(eid, fid, arg0, arg1, arg2)
 }
 
 /// Program the next timer interrupt at `deadline` (SBI TIME
@@ -156,8 +140,6 @@ pub fn shutdown() -> ! {
         0,
     );
     loop {
-        unsafe {
-            core::arch::asm!("wfi");
-        }
+        crate::audited::riscv64::wait_for_interrupt();
     }
 }

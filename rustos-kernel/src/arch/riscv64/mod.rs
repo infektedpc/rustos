@@ -176,40 +176,28 @@ impl RiscvCpu {
     pub fn set_hart_id(hart_id: usize) {
         HART_ID.store(hart_id, Ordering::Release);
         #[cfg(target_arch = "riscv64")]
-        unsafe {
-            core::arch::asm!("mv tp, {}", in(reg) hart_id);
-        }
+        crate::audited::riscv64::set_tp(hart_id);
     }
 }
 
 impl Cpu for RiscvCpu {
     fn interrupts_enabled() -> bool {
-        let sstatus: usize;
-        unsafe {
-            core::arch::asm!("csrr {}, sstatus", out(reg) sstatus);
-        }
-        sstatus & SSTATUS_SIE != 0
+        crate::audited::riscv64::read_sstatus() & SSTATUS_SIE != 0
     }
 
     fn disable_interrupts() {
-        unsafe {
-            core::arch::asm!("csrci sstatus, 2");
-        }
+        crate::audited::riscv64::clear_sie();
     }
 
     fn enable_interrupts() {
-        unsafe {
-            core::arch::asm!("csrsi sstatus, 2");
-        }
+        crate::audited::riscv64::set_sie();
     }
 
     fn halt() -> ! {
         // `wfi` returns on an interrupt, so a halt loop must loop
         // it — one `wfi` would resume into whatever comes next.
         loop {
-            unsafe {
-                core::arch::asm!("wfi");
-            }
+            crate::audited::riscv64::wait_for_interrupt();
         }
     }
 
@@ -222,11 +210,7 @@ impl Cpu for RiscvCpu {
         // there).
         #[cfg(target_arch = "riscv64")]
         {
-            let tp: usize;
-            unsafe {
-                core::arch::asm!("mv {}, tp", out(reg) tp);
-            }
-            tp
+            crate::audited::riscv64::read_tp()
         }
         #[cfg(not(target_arch = "riscv64"))]
         {
@@ -262,14 +246,11 @@ fn read_dtb_info(dtb_ptr: usize) -> Result<DtbInfo, DtbError> {
     if dtb_ptr == 0 {
         return Err(DtbError::NullPointer);
     }
-    let total_size = unsafe {
-        let raw = core::ptr::read_unaligned((dtb_ptr + 4) as *const u32);
-        u32::from_be(raw) as usize
-    };
+    let total_size = crate::audited::riscv64::dtb_total_size(dtb_ptr);
     if total_size == 0 || total_size > MAX_DTB_BYTES {
         return Err(DtbError::TooSmall);
     }
-    let bytes = unsafe { core::slice::from_raw_parts(dtb_ptr as *const u8, total_size) };
+    let bytes = crate::audited::riscv64::dtb_slice(dtb_ptr, total_size);
     parse_dtb(bytes)
 }
 

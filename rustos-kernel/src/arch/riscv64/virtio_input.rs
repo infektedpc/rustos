@@ -80,8 +80,6 @@ use rustos_syscall::{InputEvent, INPUT_KIND_KEYBOARD, INPUT_KIND_MOUSE, INPUT_KI
 // would be unused on the host, where only the pure ring and the
 // slot scan compile.
 #[cfg(target_arch = "riscv64")]
-use rustos_storage::ahci::Mmio;
-#[cfg(target_arch = "riscv64")]
 use rustos_storage::{virtio_input::MAX_DRAIN, VirtioInputDevice, VirtioInputEvent, VirtioMmio};
 #[cfg(target_arch = "riscv64")]
 use rustos_syscall::INPUT_EVENT_LEN;
@@ -332,51 +330,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 #[cfg(target_arch = "riscv64")]
 use spin::Mutex;
 
-/// Raw MMIO over a virtio-mmio slot (the same shape as the disk
-/// driver's `PhysMmio` and the net driver's `NetMmio`: each
-/// driver module owns its `Mmio` impl; the identity map covers
-/// the virtio-mmio slots, so the raw pointer is sound for the
-/// same reason as the disk driver's — the slot is a device
-/// register block, never RAM, and only this driver touches it).
+/// MMIO over a virtio-mmio slot, reached through the Sv39
+/// identity map. The audited layer owns the raw accesses.
 #[cfg(target_arch = "riscv64")]
-struct InputMmio {
-    base: *mut u8,
-}
-
-#[cfg(target_arch = "riscv64")]
-impl InputMmio {
-    /// # Safety
-    ///
-    /// The caller must have the page at `base` mapped as MMIO
-    /// (the identity map covers it — see the module docs).
-    unsafe fn new(base: usize) -> Self {
-        Self { base: base as *mut u8 }
-    }
-}
-
-#[cfg(target_arch = "riscv64")]
-impl Mmio for InputMmio {
-    fn read_u32(&mut self, offset: u32) -> u32 {
-        // SAFETY: `base` is a mapped virtio-mmio block (see
-        // `new`), and the offset is a dword inside it — the
-        // driver only ever reads the registers the spec defines.
-        unsafe {
-            core::ptr::read_volatile((self.base as *const u32).add((offset / 4) as usize))
-        }
-    }
-
-    fn write_u32(&mut self, offset: u32, value: u32) {
-        // SAFETY: as above.
-        unsafe { core::ptr::write_volatile((self.base as *mut u32).add((offset / 4) as usize), value) }
-    }
-}
-
-// The device is single-flight polling behind the INPUTS mutex
-// (one hart takes the external interrupt, interrupts off on the
-// trap path) — the same justification as the net driver's
-// `NetMmio` `Send`.
-#[cfg(target_arch = "riscv64")]
-unsafe impl Send for InputMmio {}
+type InputMmio = crate::audited::Mmio32;
 
 /// One live input device: the driver plus the DTB facts the trap
 /// handler needs (PLIC IRQ, kind). The slot index lives in
@@ -483,7 +440,7 @@ pub fn probe_input_slot(base: usize) -> Option<u32> {
     // SAFETY: the identity map covers the virtio slots as device
     // megapages (see the module docs); `base` came from the
     // DTB's `virtio,mmio` node, so it is a real slot.
-    let mut t = VirtioMmio::new(unsafe { InputMmio::new(base) });
+    let mut t = VirtioMmio::new(InputMmio::virtio_from_dtb(base));
     t.probe(VIRTIO_DEV_INPUT).ok().map(|p| p.device_id)
 }
 
@@ -515,7 +472,7 @@ pub fn init_input(slots: &[(usize, u32)]) -> Vec<InputInfo> {
         // device megapages (see the module docs); `base` came
         // from the DTB's `virtio,mmio` node, and the probe just
         // identified it as an input device.
-        let device = match VirtioInputDevice::new(unsafe { InputMmio::new(base) }) {
+        let device = match VirtioInputDevice::new(InputMmio::virtio_from_dtb(base)) {
             Ok(d) => d,
             Err(e) => {
                 crate::riscv_println!(

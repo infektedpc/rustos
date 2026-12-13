@@ -80,10 +80,10 @@
 //! stub does not push them. `rax` carries the syscall number in
 //! and the return value out.
 //!
-//! The dispatcher is the SAME [`crate::syscall::rustos_syscall_entry`]
+//! The dispatcher is the SAME `rustos_syscall_entry`
 //! the `int 0x80` stub calls — one table, one implementation, two
 //! entry paths. The only difference is the thin wrapper
-//! [`rustos_syscall_entry_fast`], which counts fast-path traps and
+//! `rustos_syscall_entry_fast`, which counts fast-path traps and
 //! prints one line the first time the path goes live.
 //!
 //! ## What the boot self-test can and cannot prove
@@ -110,8 +110,8 @@
 //! `syscall` landing after the switch but before the update would
 //! run on the previous task's kernel stack).
 
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
 use x86_64::registers::model_specific::EferFlags;
 use x86_64::registers::rflags::RFlags;
 use x86_64::VirtAddr;
@@ -149,48 +149,10 @@ pub const fn star_value(sysret_base: u16, syscall_cs: u16) -> u64 {
 }
 
 /// The per-CPU `syscall`-entry state, reached through GS after
-/// `swapgs`. Single CPU, so one static is the whole table.
-///
-/// `#[repr(C)]` pins the layout the assembly stub relies on:
-/// `kernel_stack_top` at offset 0, `user_rsp` (scratch) at
-/// offset 8 — both pinned by test.
-///
-/// The fields are [`UnsafeCell`]s on purpose: a plain `static`
-/// with plain `u64` fields is emitted into `.rodata` by the
-/// compiler (safe Rust can never write it), and the first raw
-/// write through the pointer would `#PF` — the Batch 11 test
-/// binary segfaulted on exactly that. `UnsafeCell` keeps the
-/// static in writable memory. Access is sound for the same
-/// reason as the TSS (see `crate::gdt`): single CPU, writers run
-/// with interrupts off, and the stub only touches the scratch
-/// slot while interrupts are off.
-#[repr(C)]
-pub struct SyscallGs {
-    /// Top of the running task's kernel stack: the `rsp` the stub
-    /// switches to on entry. Mirrors `TSS.rsp[0]`; updated on
-    /// every task switch (see [`set_kernel_stack_top`]).
-    pub kernel_stack_top: UnsafeCell<u64>,
-    /// Scratch: the user `rsp`, saved by the stub before it
-    /// switches stacks and pushed onto the kernel stack
-    /// immediately after — the slot is dead from that point on,
-    /// so a later trap overwriting it is harmless.
-    pub user_rsp: UnsafeCell<u64>,
-}
-
-// SAFETY: single CPU; the fields are written only with interrupts
-// off (the task switch, and the stub itself), and read only from
-// the stub (after `swapgs`, interrupts off) or from the same
-// interrupt-off paths. No two contexts can touch them at once.
-unsafe impl Sync for SyscallGs {}
-
-impl SyscallGs {
-    const fn new() -> Self {
-        Self {
-            kernel_stack_top: UnsafeCell::new(0),
-            user_rsp: UnsafeCell::new(0),
-        }
-    }
-}
+/// `swapgs` (audited layer: the layout and `Sync` reasoning live
+/// there). `kernel_stack_top` at offset 0, `user_rsp` at offset
+/// 8 — both pinned by test.
+pub use crate::audited::x86_64::SyscallGs;
 
 static SYSCALL_GS: SyscallGs = SyscallGs::new();
 
@@ -209,9 +171,7 @@ pub fn syscall_gs_addr() -> VirtAddr {
 /// caller runs with interrupts off — and the stub only reads the
 /// field after `swapgs`, which cannot interleave with this write.
 pub fn set_kernel_stack_top(top: VirtAddr) {
-    unsafe {
-        *SYSCALL_GS.kernel_stack_top.get() = top.as_u64();
-    }
+    crate::audited::x86_64::set_syscall_gs_kernel_stack_top(&SYSCALL_GS, top);
 }
 
 /// The `kernel_stack_top` value right now, for tests and
@@ -219,11 +179,11 @@ pub fn set_kernel_stack_top(top: VirtAddr) {
 /// before that it is 0 — the same as `TSS.rsp[0]` for the idle
 /// task, which never runs in ring 3.)
 pub fn kernel_stack_top() -> VirtAddr {
-    VirtAddr::new(unsafe { *SYSCALL_GS.kernel_stack_top.get() })
+    crate::audited::x86_64::syscall_gs_kernel_stack_top(&SYSCALL_GS)
 }
 
 /// Fast-path traps taken so far (every `syscall`-instruction entry
-/// through [`rustos_syscall_entry_fast`]).
+/// through `rustos_syscall_entry_fast`).
 static FAST_SYSCALLS: AtomicU64 = AtomicU64::new(0);
 
 /// How many `syscall`-instruction traps have been taken.
@@ -271,13 +231,9 @@ impl FastEntryInfo {
 /// process.
 #[cfg(not(test))]
 pub fn init() -> FastEntryInfo {
-    // EFER.SCE: enable `syscall`/`sysret`. `update` preserves the
-    // other EFER bits (LME, NXE, ...) and the reserved fields.
-    unsafe {
-        Efer::update(|flags| {
-            flags.insert(EferFlags::SYSTEM_CALL_EXTENSIONS);
-        });
-    }
+    // EFER.SCE: enable `syscall`/`sysret` (audited MSR write;
+    // preserves the other EFER bits).
+    crate::audited::x86_64::enable_efer_sce();
     // LSTAR: the fast stub (see below).
     LStar::write(syscall_entry_fast_addr());
     // STAR: validated by the crate — the GDT order (user data
@@ -307,8 +263,8 @@ pub fn read_back() -> FastEntryInfo {
     FastEntryInfo {
         efer_raw: Efer::read_raw(),
         lstar: LStar::read(),
-        star_raw: unsafe { Star::MSR.read() },
-        sfmask_raw: unsafe { SFMask::MSR.read() },
+        star_raw: crate::audited::x86_64::read_star_raw(),
+        sfmask_raw: crate::audited::x86_64::read_sfmask_raw(),
         gs_base: GsBase::read(),
         kernel_gs_base: KernelGsBase::read(),
     }
@@ -319,7 +275,7 @@ pub fn read_back() -> FastEntryInfo {
 /// register arguments (C ABI order — the stub does the shuffle).
 ///
 /// It is the SAME dispatcher the `int 0x80` path calls
-/// ([`crate::syscall::rustos_syscall_entry`]): one table, one
+/// (`rustos_syscall_entry`): one table, one
 /// implementation, two entry paths. The only additions are the
 /// trap counter and the one-shot "fast entry live" line — the
 /// first fast trap is the on-box proof the path works (hello's
@@ -328,156 +284,29 @@ pub fn read_back() -> FastEntryInfo {
 ///
 /// Never returns for `exit`, exactly like the `int 0x80` path:
 /// the task is terminated and the kernel switches away.
-#[no_mangle]
-pub extern "C" fn rustos_syscall_entry_fast(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+pub(crate) extern "C" fn rustos_syscall_entry_fast_impl(
+    number: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+) -> i64 {
     let n = FAST_SYSCALLS.fetch_add(1, Ordering::Relaxed);
     if n == 0 {
         crate::serial_println!("syscall: fast entry live (first `syscall`-instruction trap)");
     }
-    crate::syscall::rustos_syscall_entry(number, a0, a1, a2)
+    crate::syscall::rustos_syscall_entry_impl(number, a0, a1, a2)
 }
 
-// The `syscall`-instruction entry stub: `swapgs` onto the per-CPU
-// struct, switch to the running task's kernel stack, save the
-// registers the dispatcher may clobber and the user expects back,
-// swap GS BACK to the user base, call
-// [`rustos_syscall_entry_fast`] with the trap's arguments, restore,
-// `sysret` back to ring 3.
-//
-// The swap back before the call is load-bearing, not tidy-up (see
-// the module docs): the dispatcher can switch tasks (`yield`,
-// `msg_recv` blocking) or abandon the stub entirely (`exit` via
-// `enter`), and a task switched away or exited mid-syscall must
-// leave the user GS state (GS base 0, `KernelGsBase` the struct)
-// behind. Through Batch 12 the stub held the kernel GS base
-// across the call and only swapped back before `sysret` — so a
-// task suspended in `yield` left (GS base = struct,
-// `KernelGsBase` = 0) behind, the next task's entry `swapgs`
-// inverted the pair, and its first GS-relative store faulted at
-// address 0x8. That is the 2026-11-30 second Batch 12 boot fault.
-// The epilogue needs no GS access at all (plain pops and a plain
-// `mov rsp, [rsp]`), so no swap back is needed after the call:
-// on return GS is already the user base (0) and `KernelGsBase`
-// already the struct, and `sysretq` returns to ring 3 in that
-// state — including on the exit path, which never returns here.
-//
-// Saved-register offsets from `rbp` (which points at the saved
-// `r11` after the pushes): r11 0, rcx 8, r10 16, r9 24, r8 32,
-// rdx 40, rsi 48, rdi 56, user_rsp 64.
-//
-// The stub runs with interrupts off (`SFMASK` masks IF on entry),
-// so no IRQ can land between the `swapgs` and the stack switch.
-// A task switch CAN interleave once the dispatcher runs (that is
-// the whole point of `yield`/`msg_recv`/`exit`) — which is why
-// the GS pair is restored before the call, not after it. The
-// per-CPU `user_rsp` scratch slot is live only between the two
-// prologue instructions that use it (`mov gs:[8], rsp` and the
-// `push gs:[8]`), both before the swap back, so no switch can
-// ever see it half-written.
-//
-// The stack is forced 16-byte aligned before the `call` (`and
-// rsp, -16`): the stub cannot know the caller's alignment, and
-// the Rust dispatcher may use SSE. The saved registers sit above
-// `rbp` and are untouched by the alignment or the call's return
-// address — `rbp` itself survives the call (callee-saved), so
-// `mov rsp, rbp` restores the frame afterwards.
-//
-// Ring 3 ONLY: `sysret` always returns to ring 3, so kernel code
-// must never issue `syscall` (see the module docs). The stub
-// assumes the caller came from ring 3.
-core::arch::global_asm!(
-    ".text",
-    ".globl syscall_entry_fast",
-    "syscall_entry_fast:",
-    // GS base <-> KernelGsBase: GS now points at SyscallGs.
-    "swapgs",
-    // Save the user rsp in the per-CPU scratch slot, then switch
-    // to the running task's kernel stack top.
-    "mov gs:[8], rsp",
-    "mov rsp, gs:[0]",
-    // The user rsp, onto the kernel stack (restored before sysret).
-    "push qword ptr gs:[8]",
-    // Save what the dispatcher may clobber and the user expects
-    // back: the syscall arguments (rdi/rsi/rdx — the C-ABI shuffle
-    // below overwrites them), the extra arguments (r8/r9/r10), and
-    // rcx/r11, which hold the user RIP/RFLAGS for `sysret`.
-    // rbx/rbp/r12-r15 are callee-saved: the Rust fn preserves them.
-    // rax carries the syscall number in and the return value out.
-    "push rdi",
-    "push rsi",
-    "push rdx",
-    "push r8",
-    "push r9",
-    "push r10",
-    "push rcx",
-    "push r11",
-    "mov rbp, rsp",
-    // Syscall args, per the libc convention (rax = number, rdi =
-    // a0, rsi = a1, rdx = a2), into C ABI order for the Rust
-    // dispatcher (rdi = number, rsi = a0, rdx = a1, rcx = a2).
-    // r10/r8/r9 (the 4th–6th Linux-convention args) are saved
-    // above but not passed on: no RustOS syscall takes more than
-    // three arguments, so the dispatcher never reads them.
-    "mov rdi, rax",
-    "mov rsi, [rbp + 56]",
-    "mov rdx, [rbp + 48]",
-    "mov rcx, [rbp + 40]",
-    // GS back to the user base (0) BEFORE the dispatcher call:
-    // the dispatcher can switch tasks (yield / msg_recv blocking)
-    // or abandon the stub entirely (exit via `enter`), and a task
-    // switched away or exited mid-syscall must leave the user GS
-    // state behind — otherwise the next task's entry `swapgs`
-    // inverts the pair and its first GS-relative store faults at
-    // address 0x8 (the 2026-11-30 second Batch 12 boot fault: sh's
-    // first `write` died at the stub's `mov gs:[8], rsp` while
-    // hello was suspended in `yield` holding the kernel GS base).
-    // No swap back is needed after the call: the epilogue touches
-    // no GS-relative slot, and GS is already the user base here.
-    "swapgs",
-    "and rsp, -16",
-    "call rustos_syscall_entry_fast",
-    // Return value back into the saved rax slot is NOT needed:
-    // rax already holds it, and the pops below restore every
-    // other register. Just restore the frame.
-    "mov rsp, rbp",
-    "pop r11",
-    "pop rcx",
-    "pop r10",
-    "pop r9",
-    "pop r8",
-    "pop rdx",
-    "pop rsi",
-    "pop rdi",
-    // rsp now points at the saved user-rsp slot on the kernel
-    // stack: restore the user rsp and return to ring 3 (RIP from
-    // rcx, RFLAGS from r11 — both restored above). No `swapgs`
-    // here: GS was already swapped back to the user base (0)
-    // before the dispatcher call, so a task switched away or
-    // exited mid-syscall leaves the correct user GS state behind
-    // (see the pre-call `swapgs` above) — and `sysretq` returns
-    // to ring 3 with GS base 0, `KernelGsBase` the struct.
-    //
-    // `sysretq`, NOT bare `sysret`: the 32-bit form (`sysretl`,
-    // encoding `0f 07`) returns to compatibility mode (CS.L=0,
-    // CS.D=1), and the user task's `ret` then pops 4 bytes of an
-    // 8-byte return address — the next `ret` pops the leftover
-    // zero half as its return address and jumps to RIP 0. That
-    // is exactly the 2026-11-30 Batch 12 boot fault: hello died
-    // with `#PF` (user task pid 2, rip 0x0, error 0x14) right
-    // after its first fast trap. The 64-bit form (`48 0f 07`)
-    // returns to 64-bit mode (CS.L=1), where `ret` pops the full
-    // 8 bytes. Pinned by `stub_returns_with_sysretq` below.
-    "mov rsp, [rsp]",
-    "sysretq",
-);
-
-extern "C" {
-    fn syscall_entry_fast();
-}
+// The `syscall`-instruction entry stub assembly lives in the
+// audited layer (`crate::audited::x86_64`), verbatim: `swapgs`
+// onto the per-CPU struct, switch to the running task's kernel
+// stack, save registers, swap GS back before calling
+// `rustos_syscall_entry_fast`, restore, `sysretq`. The full
+// contract comment travels with the assembly.
 
 /// Address of the `syscall`-instruction assembly stub, for LSTAR.
 pub fn syscall_entry_fast_addr() -> VirtAddr {
-    VirtAddr::new(syscall_entry_fast as *const () as u64)
+    crate::audited::x86_64::syscall_entry_fast_addr()
 }
 
 #[cfg(test)]
@@ -580,12 +409,12 @@ mod tests {
         let mut found: Option<usize> = None;
         let mut count = 0usize;
         for i in 0..128 {
-            let b = unsafe { *addr.add(i) };
+            let b = crate::audited::x86_64::stub_code_byte(addr, i);
             if b == 0xcc {
                 break;
             }
             if b == 0x0f && i + 1 < 128 {
-                let next = unsafe { *addr.add(i + 1) };
+                let next = crate::audited::x86_64::stub_code_byte(addr, i + 1);
                 if next == 0x07 {
                     count += 1;
                     found = Some(i);
@@ -598,7 +427,7 @@ mod tests {
         );
         let i = found.expect("stub must contain a `0f 07` (the sysret)");
         assert!(i > 0, "sysret must not be the stub's first byte");
-        let prefix = unsafe { *addr.add(i - 1) };
+        let prefix = crate::audited::x86_64::stub_code_byte(addr, i - 1);
         assert_eq!(
             prefix, 0x48,
             "sysret must carry the REX.W prefix (sysretq, `48 0f 07`); bare `0f 07` is sysretl, which returns to compatibility mode"
@@ -627,24 +456,23 @@ mod tests {
         // (`0xcc`) padding byte or 128 bytes. The `call` is found
         // by its rel32 target (`rustos_syscall_entry_fast`).
         let addr = syscall_entry_fast_addr().as_u64() as *const u8;
-        let target = rustos_syscall_entry_fast as *const () as u64;
+        let target = crate::audited::x86_64::rustos_syscall_entry_fast as *const () as u64;
         let mut call_at: Option<usize> = None;
         let mut swaps: Vec<usize> = Vec::new();
         for i in 0..128 {
-            let b = unsafe { *addr.add(i) };
+            let b = crate::audited::x86_64::stub_code_byte(addr, i);
             if b == 0xcc {
                 break;
             }
             if b == 0x0f && i + 2 < 128 {
-                let b1 = unsafe { *addr.add(i + 1) };
-                let b2 = unsafe { *addr.add(i + 2) };
+                let b1 = crate::audited::x86_64::stub_code_byte(addr, i + 1);
+                let b2 = crate::audited::x86_64::stub_code_byte(addr, i + 2);
                 if b1 == 0x01 && b2 == 0xf8 {
                     swaps.push(i);
                 }
             }
             if b == 0xe8 && i + 4 < 128 {
-                let rel =
-                    unsafe { core::ptr::read_unaligned(addr.add(i + 1) as *const i32) } as i64;
+                let rel = crate::audited::x86_64::stub_code_i32(addr, i + 1) as i64;
                 let dest = addr as u64 as i64 + i as i64 + 5 + rel;
                 if dest as u64 == target {
                     call_at = Some(i);

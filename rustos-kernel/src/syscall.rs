@@ -33,7 +33,7 @@
 //! [`rustos_syscall::ALL_SYSCALLS`] are pinned by tests below, so
 //! the kernel cannot drift from the ABI. Both entry paths
 //! (`int 0x80` and the `syscall` instruction) call the same
-//! [`dispatch`] through [`rustos_syscall_entry`], so a program
+//! [`dispatch`] through `rustos_syscall_entry`, so a program
 //! behaves identically whichever trap it issues.
 //!
 //! ## The entry path
@@ -41,7 +41,7 @@
 //! `int 0x80` lands in the [`syscall_entry`] assembly stub (registered
 //! as the IDT gate for vector `0x80` in `crate::interrupts`). The stub
 //! saves all general-purpose registers, moves the trap's register
-//! arguments into the C ABI order, calls [`rustos_syscall_entry`]
+//! arguments into the C ABI order, calls `rustos_syscall_entry`
 //! (the Rust dispatcher below), writes the return value into the
 //! saved `rax` slot, restores the registers, and `iretq`s. The stub
 //! works for callers in any ring: from ring 0 the CPU pushes only
@@ -535,7 +535,7 @@ fn checked_buf(ptr: u64, len: usize, user: bool) -> Result<&'static [u8], i64> {
     if user && !crate::userspace::is_user_buffer(ptr, len) {
         return Err(ERR_FAULT);
     }
-    Ok(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) })
+    Ok(crate::audited::validated_user_slice(ptr, len))
 }
 
 /// Validate a syscall output pointer: null is `-EFAULT`; for a
@@ -551,7 +551,7 @@ fn checked_buf_mut(ptr: u64, len: usize, user: bool) -> Result<&'static mut [u8]
     if user && !crate::userspace::is_user_buffer(ptr, len) {
         return Err(ERR_FAULT);
     }
-    Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) })
+    Ok(crate::audited::validated_user_slice_mut(ptr, len))
 }
 
 /// Dispatch one syscall: `number` with register arguments `a0`, `a1`,
@@ -1293,7 +1293,7 @@ impl SyscallDevices for KernelDevices {
 }
 
 /// The Rust half of the vector-0x80 handler, called from the
-/// [`syscall_entry`] assembly stub with the trap's register arguments.
+/// vector-0x80 assembly stub with the trap's register arguments.
 /// Returns the value that goes back in the caller's `rax`.
 ///
 /// Never returns for `exit`: the calling task is terminated and the
@@ -1306,8 +1306,12 @@ impl SyscallDevices for KernelDevices {
 /// [`riscv_syscall_entry`](crate::arch::riscv64::syscall::riscv_syscall_entry),
 /// same shape over `RiscvDevices`.
 #[cfg(target_arch = "x86_64")]
-#[no_mangle]
-pub extern "C" fn rustos_syscall_entry(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+pub(crate) extern "C" fn rustos_syscall_entry_impl(
+    number: u64,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+) -> i64 {
     let mut devices = KernelDevices;
     match dispatch(number, a0, a1, a2, &mut devices) {
         SyscallOutcome::Returned(ret) => ret,
@@ -1335,79 +1339,17 @@ pub extern "C" fn rustos_syscall_entry(number: u64, a0: u64, a1: u64, a2: u64) -
     }
 }
 
-// The vector-0x80 entry stub: save every general-purpose register,
-// call [`rustos_syscall_entry`] with the trap's arguments, put the
-// return value in the saved `rax` slot, restore the registers, `iretq`.
-//
-// Saved-register offsets from `rbp` (which points at the saved
-// `r15` after the pushes): r15 0, r14 8, r13 16, r12 24, r11 32,
-// r10 40, r9 48, r8 56, rbp 64, rbx 72, rdi 80, rsi 88, rdx 96,
-// rcx 104, rax 112.
-//
-// The stack is forced 16-byte aligned before the `call` (`and rsp,
-// -16`): the stub cannot know the caller's alignment, and the Rust
-// dispatcher may use SSE. The saved registers sit above `rbp` and
-// are untouched by the alignment or the call's return address.
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".text",
-    ".globl syscall_entry",
-    "syscall_entry:",
-    "push rax",
-    "push rcx",
-    "push rdx",
-    "push rsi",
-    "push rdi",
-    "push rbx",
-    "push rbp",
-    "push r8",
-    "push r9",
-    "push r10",
-    "push r11",
-    "push r12",
-    "push r13",
-    "push r14",
-    "push r15",
-    "mov rbp, rsp",
-    // Syscall args, per the libc convention (rax = number, rdi = a0,
-    // rsi = a1, rdx = a2), into C ABI order for the Rust dispatcher
-    // (rdi = number, rsi = a0, rdx = a1, rcx = a2).
-    "mov rdi, [rbp + 112]",
-    "mov rsi, [rbp + 80]",
-    "mov rdx, [rbp + 88]",
-    "mov rcx, [rbp + 96]",
-    "and rsp, -16",
-    "call rustos_syscall_entry",
-    // Return value back into the saved rax slot.
-    "mov [rbp + 112], rax",
-    "mov rsp, rbp",
-    "pop r15",
-    "pop r14",
-    "pop r13",
-    "pop r12",
-    "pop r11",
-    "pop r10",
-    "pop r9",
-    "pop r8",
-    "pop rbp",
-    "pop rbx",
-    "pop rdi",
-    "pop rsi",
-    "pop rdx",
-    "pop rcx",
-    "pop rax",
-    "iretq",
-);
-
-#[cfg(target_arch = "x86_64")]
-extern "C" {
-    fn syscall_entry();
-}
+// The vector-0x80 entry stub assembly lives in the audited layer
+// (`crate::audited::x86_64`), verbatim: save every general-purpose
+// register, call `rustos_syscall_entry` with the trap's
+// arguments, put the return value in the saved `rax` slot, restore
+// the registers, `iretq`. The full register-offset and alignment
+// contract travels with the assembly.
 
 /// Address of the vector-0x80 assembly stub, for the IDT gate.
 #[cfg(target_arch = "x86_64")]
 pub fn syscall_entry_addr() -> VirtAddr {
-    VirtAddr::new(syscall_entry as *const () as u64)
+    crate::audited::x86_64::syscall_entry_addr()
 }
 
 /// Issue a real `int 0x80` syscall from kernel code, with libc's
@@ -1417,18 +1359,7 @@ pub fn syscall_entry_addr() -> VirtAddr {
 /// 32-bit compat entry instead of this kernel.
 #[cfg(all(not(test), target_arch = "x86_64"))]
 pub fn invoke_syscall(number: u64, a0: u64, a1: u64, a2: u64) -> i64 {
-    let ret: i64;
-    unsafe {
-        core::arch::asm!(
-            "int 0x80",
-            inlateout("rax") number as i64 => ret,
-            in("rdi") a0,
-            in("rsi") a1,
-            in("rdx") a2,
-            options(nostack, preserves_flags),
-        );
-    }
-    ret
+    crate::audited::x86_64::invoke_int80(number, a0, a1, a2)
 }
 
 /// Boot self-test: issue real `int 0x80` syscalls from kernel code

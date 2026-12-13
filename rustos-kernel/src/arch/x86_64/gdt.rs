@@ -36,13 +36,8 @@ pub const DOUBLE_FAULT_STACK_SIZE: usize = 4096 * 5;
 lazy_static! {
     static ref TSS: TaskStateSegment = {
         let mut tss = TaskStateSegment::new();
-        tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = {
-            // A function-local `static mut`: lives for the whole run,
-            // but is only touched here, once, at first use.
-            static mut STACK: [u8; DOUBLE_FAULT_STACK_SIZE] = [0; DOUBLE_FAULT_STACK_SIZE];
-            let stack_start = VirtAddr::from_ptr(&raw const STACK);
-            stack_start + DOUBLE_FAULT_STACK_SIZE as u64
-        };
+        tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] =
+            crate::audited::x86_64::double_fault_stack_top::<DOUBLE_FAULT_STACK_SIZE>();
         tss
     };
 }
@@ -68,10 +63,7 @@ lazy_static! {
 /// on a privilege change, which cannot happen while interrupts are
 /// off and the CPU is in ring 0.
 pub fn set_kernel_stack_top(top: VirtAddr) {
-    let tss = &raw const *TSS as *mut TaskStateSegment;
-    unsafe {
-        (*tss).privilege_stack_table[0] = top;
-    }
+    crate::audited::x86_64::write_tss_rsp0(&TSS, top);
 }
 
 /// The `TSS.rsp[0]` value right now, for tests and diagnostics.
@@ -151,17 +143,8 @@ lazy_static! {
 /// Must be called once, early in `kernel_main`, before interrupts are
 /// enabled or exceptions are expected.
 pub fn init() -> SegmentSelector {
-    use x86_64::instructions::segmentation::{Segment, CS, DS, ES, SS};
-    use x86_64::instructions::tables::load_tss;
-
     GDT.0.load();
-    unsafe {
-        CS::set_reg(GDT.1);
-        SS::set_reg(GDT.2);
-        DS::set_reg(GDT.2);
-        ES::set_reg(GDT.2);
-        load_tss(GDT.3);
-    }
+    crate::audited::x86_64::load_segment_registers(GDT.1, GDT.2, GDT.3);
     GDT.1
 }
 

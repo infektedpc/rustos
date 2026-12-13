@@ -308,55 +308,10 @@ use rustos_hal::Timer;
 #[cfg(target_arch = "riscv64")]
 use spin::Mutex;
 
-/// Raw MMIO over a virtio-mmio slot (the same shape as the
-/// disk driver's `PhysMmio` and the GPU driver's `GpuMmio`:
-/// each driver module owns its `Mmio` impl; the identity map
-/// covers the virtio-mmio slots, so the raw pointer is sound
-/// for the same reason as the disk driver's — the slot is a
-/// device register block, never RAM, and only this driver
-/// touches it).
+/// MMIO over a virtio-mmio slot, reached through the Sv39
+/// identity map. The audited layer owns the raw accesses.
 #[cfg(target_arch = "riscv64")]
-struct NetMmio {
-    base: *mut u8,
-}
-
-#[cfg(target_arch = "riscv64")]
-impl NetMmio {
-    /// # Safety
-    ///
-    /// The caller must have the page at `base` mapped as MMIO
-    /// (the identity map covers it — see the module docs).
-    unsafe fn new(base: usize) -> Self {
-        Self { base: base as *mut u8 }
-    }
-}
-
-#[cfg(target_arch = "riscv64")]
-impl Mmio for NetMmio {
-    fn read_u32(&mut self, offset: u32) -> u32 {
-        // SAFETY: `base` is a mapped virtio-mmio block (see
-        // `new`), and the offset is a dword inside it — the
-        // driver only ever reads the registers the spec defines.
-        unsafe {
-            core::ptr::read_volatile(
-                (self.base as *const u32).add((offset / 4) as usize),
-            )
-        }
-    }
-
-    fn write_u32(&mut self, offset: u32, value: u32) {
-        // SAFETY: as above.
-        unsafe {
-            core::ptr::write_volatile(
-                (self.base as *mut u32).add((offset / 4) as usize),
-                value,
-            )
-        }
-    }
-}
-
-#[cfg(target_arch = "riscv64")]
-unsafe impl Send for NetMmio {}
+type NetMmio = crate::audited::Mmio32;
 
 #[cfg(target_arch = "riscv64")]
 impl NetClock for super::timer::RiscvTimer {
@@ -404,12 +359,12 @@ pub fn init_net(slots: &[(usize, u32)]) -> Result<NetInfo, NetInitError> {
         // SAFETY: the identity map covers the virtio slots as
         // device megapages (see the module docs); `base` came
         // from the DTB's `virtio,mmio` node, so it is a real slot.
-        let mut t = VirtioMmio::new(unsafe { NetMmio::new(base) });
+        let mut t = VirtioMmio::new(NetMmio::virtio_from_dtb(base));
         t.probe(VIRTIO_DEV_NET).ok().map(|p| p.device_id)
     })
     .ok_or(NetInitError::NoNet)?;
     // SAFETY: as above.
-    let device = VirtioNetDevice::new(unsafe { NetMmio::new(base) }).map_err(NetInitError::Device)?;
+    let device = VirtioNetDevice::new(NetMmio::virtio_from_dtb(base)).map_err(NetInitError::Device)?;
     let info = NetInfo {
         slot,
         irq,

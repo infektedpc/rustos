@@ -52,11 +52,9 @@ pub fn vga_available() -> bool {
 /// to VGA at all, and the kernel runs serial-only. The mapping itself
 /// cannot be host-tested; see the module tests for what is covered.
 ///
-/// # Safety
-///
 /// The caller must pass the kernel's live page-table mapper and a
 /// frame allocator over genuinely free frames (only used for the
-/// intermediate page-table frames `map_to` may need).
+/// intermediate page-table frames mapping may need).
 pub fn init(
     mapper: &mut OffsetPageTable,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,
@@ -145,10 +143,7 @@ pub type Buffer = [[ScreenChar; BUFFER_WIDTH]; BUFFER_HEIGHT];
 /// buffer except through [`_print`] / the `print!` macros, which are
 /// guarded by the flag.
 pub fn vga_buffer() -> &'static mut Buffer {
-    // SAFETY: 0xb8000 is the conventional VGA text buffer address.
-    // The caller must have mapped it first (see `init`); the global
-    // writer is only reached through `_print`, which checks that.
-    unsafe { &mut *(VGA_TEXT_BUFFER_ADDR as *mut Buffer) }
+    crate::audited::x86_64::vga_text_buffer(VGA_TEXT_BUFFER_ADDR)
 }
 
 /// A writer over a VGA text buffer.
@@ -190,11 +185,9 @@ impl Writer {
                     },
                     color_code,
                 };
-                // Volatile write: this is memory-mapped I/O, the
-                // compiler must not elide or reorder it.
-                unsafe {
-                    core::ptr::write_volatile(&mut self.buffer[row][col], character);
-                }
+                // Volatile write through the audited layer: this
+                // is memory-mapped I/O.
+                crate::audited::x86_64::vga_write_cell(self.buffer, row, col, character);
                 self.column_position += 1;
             }
         }
@@ -214,10 +207,13 @@ impl Writer {
             for row in 1..BUFFER_HEIGHT {
                 for col in 0..BUFFER_WIDTH {
                     let character =
-                        unsafe { core::ptr::read_volatile(&self.buffer[row][col]) };
-                    unsafe {
-                        core::ptr::write_volatile(&mut self.buffer[row - 1][col], character);
-                    }
+                        crate::audited::x86_64::vga_read_cell(self.buffer, row, col);
+                    crate::audited::x86_64::vga_write_cell(
+                        self.buffer,
+                        row - 1,
+                        col,
+                        character,
+                    );
                 }
             }
             self.clear_row(BUFFER_HEIGHT - 1);
@@ -235,15 +231,13 @@ impl Writer {
             color_code: self.color_code,
         };
         for col in 0..BUFFER_WIDTH {
-            unsafe {
-                core::ptr::write_volatile(&mut self.buffer[row][col], blank);
-            }
+            crate::audited::x86_64::vga_write_cell(self.buffer, row, col, blank);
         }
     }
 
     /// Read back one cell (tests and diagnostics).
     pub fn read_char(&self, row: usize, col: usize) -> ScreenChar {
-        unsafe { core::ptr::read_volatile(&self.buffer[row][col]) }
+        crate::audited::x86_64::vga_read_cell(self.buffer, row, col)
     }
 }
 

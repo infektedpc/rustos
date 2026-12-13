@@ -64,7 +64,7 @@
 //! buffer), so the "per-process trapframe" half of the sketch was
 //! already built in Phase 3.
 //!
-//! Budget: the table pool ([`MAP_POOL_LEN`]) hands out 5 tables
+//! Budget: the audited table pool (128 tables) hands out 5 tables
 //! per user task (root + RAM L1 copy + ~3 L0 tables for code /
 //! stack / heap) — 128 tables cover ~25 user-task loads. Tables
 //! are never freed (no reaper yet, like the task stacks): a spawn
@@ -73,37 +73,15 @@
 //! into the shared root after Phase 9, so the whole pool is the
 //! per-task budget.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-
 use rustos_hal::{MapError, MapFlags, Mmu, PhysAddr, VirtAddr};
-use rustos_memory::sv39::{pte_new, satp_root_pa, satp_sv39, Sv39Mapper, Sv39Table};
+use rustos_memory::sv39::{satp_root_pa, satp_sv39, Sv39Mapper, Sv39Table};
 use rustos_memory::{SV39_PTE_A, SV39_PTE_D, SV39_PTE_G, SV39_PTE_R, SV39_PTE_W, SV39_PTE_X};
 
 use super::RAM_BASE;
 
-/// One 4 KiB page table, 4 KiB aligned (a PTE points at it by
-/// physical page number, so the alignment is load-bearing).
-#[repr(align(4096))]
-#[derive(Clone, Copy)]
-struct AlignedTable(Sv39Table);
-
-/// The root table (level 2).
-static mut ROOT_TABLE: AlignedTable = AlignedTable([0; 512]);
-/// The L1 table for VPN[2] = 0 (the low 1 GiB: devices).
-static mut LOW_L1_TABLE: AlignedTable = AlignedTable([0; 512]);
-/// The L1 table for VPN[2] = 2 (RAM at `0x80000000`).
-static mut RAM_L1_TABLE: AlignedTable = AlignedTable([0; 512]);
-
-/// Pool of tables for [`Mmu::map`] and [`create_user_root`]
-/// (Phase 9): roots, RAM L1 copies, and L0 tables for user pages.
-/// Each table is handed out once; 128 covers ~25 user-task loads
-/// at 5 tables each (root + L1 copy + ~3 L0 tables) with headroom.
-/// Nothing maps into the shared root after Phase 9, so the whole
-/// pool is the per-task budget — a spawn past it fails cleanly
-/// with `MapFailed` (see the module docs).
-const MAP_POOL_LEN: usize = 128;
-static mut MAP_POOL: [AlignedTable; MAP_POOL_LEN] = [AlignedTable([0; 512]); MAP_POOL_LEN];
-static MAP_POOL_NEXT: AtomicUsize = AtomicUsize::new(0);
+// The table statics and pool live in the audited layer
+// (`crate::audited::riscv64`); this module owns the mapping
+// policy and flags.
 
 /// Flags for device megapages: readable, writable, global,
 /// accessed, dirty — never executable, never userspace.
@@ -128,32 +106,13 @@ const RAM_FLAGS: u64 = DEV_FLAGS | SV39_PTE_X;
 /// except through a user page (with `sstatus.SUM` set), so the
 /// holes are invisible to it.
 pub fn init_identity_map(ram_len: usize) -> usize {
-    unsafe {
-        let root = &mut *core::ptr::addr_of_mut!(ROOT_TABLE);
-        let low = &mut *core::ptr::addr_of_mut!(LOW_L1_TABLE);
-        let ram = &mut *core::ptr::addr_of_mut!(RAM_L1_TABLE);
-        // Root pointers (V only: R=W=X=0 means "next level").
-        root.0[0] = pte_new(low.0.as_ptr() as usize, 0);
-        root.0[2] = pte_new(ram.0.as_ptr() as usize, 0);
-        // Low 1 GiB: 512 megapages, devices (R/W, no X).
-        for (i, slot) in low.0.iter_mut().enumerate() {
-            *slot = pte_new(i * 2 * 1024 * 1024, DEV_FLAGS);
-        }
-        // RAM: ram_len rounded up to whole megapages, skipping
-        // the userspace slots (see the doc comment above).
-        let pages = ram_len.div_ceil(2 * 1024 * 1024);
-        for (i, slot) in ram.0.iter_mut().take(pages).enumerate() {
-            let base = RAM_BASE + i * 2 * 1024 * 1024;
-            if super::layout::USER_RANGES
-                .iter()
-                .any(|(start, end)| base < *end as usize && base + 2 * 1024 * 1024 > *start as usize)
-            {
-                continue;
-            }
-            *slot = pte_new(base, RAM_FLAGS);
-        }
-        root.0.as_ptr() as usize
-    }
+    crate::audited::riscv64::init_identity_tables(
+        ram_len,
+        RAM_BASE,
+        &super::layout::USER_RANGES,
+        DEV_FLAGS,
+        RAM_FLAGS,
+    )
 }
 
 /// The root table's physical address (== its address: the tables
@@ -163,7 +122,7 @@ pub fn init_identity_map(ram_len: usize) -> usize {
 /// loader builds its [`RiscvMmu`] over a per-task root, not this
 /// one (Phase 9).
 pub fn root_pa() -> usize {
-    unsafe { &*core::ptr::addr_of!(ROOT_TABLE) }.0.as_ptr() as usize
+    crate::audited::riscv64::identity_root_pa()
 }
 
 /// Write `satp` (MODE Sv39, root PPN) and fence the TLB. The
@@ -180,10 +139,7 @@ pub fn enable(root_pa: usize) {
 /// temporary switch into a new task's root (it saved the raw
 /// value with [`read_satp`], not a root address).
 pub fn load_satp_value(satp: usize) {
-    unsafe {
-        core::arch::asm!("csrw satp, {}", in(reg) satp);
-        core::arch::asm!("sfence.vma");
-    }
+    crate::audited::riscv64::load_satp_value(satp);
 }
 
 /// Write `satp` for the root table at `root_pa` (MODE Sv39) and
@@ -201,11 +157,7 @@ pub fn load_satp(root_pa: usize) {
 /// loader saves it before its temporary switch into a new task's
 /// root and restores it with [`load_satp_value`].
 pub fn read_satp() -> usize {
-    let satp: usize;
-    unsafe {
-        core::arch::asm!("csrr {}, satp", out(reg) satp);
-    }
-    satp
+    crate::audited::riscv64::read_satp()
 }
 
 /// The root physical address behind a `satp` value (the inverse
@@ -227,23 +179,7 @@ pub fn satp_value_root_pa(satp: usize) -> usize {
 /// copied from it) and before the task is ever switched to. The
 /// tables are never freed — see the module docs for the budget.
 pub fn create_user_root() -> Option<usize> {
-    let root = RiscvMmu::alloc_table()?;
-    let ram_l1 = RiscvMmu::alloc_table()?;
-    unsafe {
-        let low = &*core::ptr::addr_of!(LOW_L1_TABLE);
-        let ram = &*core::ptr::addr_of!(RAM_L1_TABLE);
-        let root_table = &mut *root;
-        let l1_table = &mut *ram_l1;
-        // The kernel megapages, copied: every RAM leaf the
-        // identity map built, supervisor-only — and the
-        // userspace-slot entries, which are invalid in the shared
-        // table and stay invalid here until the loader maps this
-        // task's own pages into them.
-        l1_table.copy_from_slice(&ram.0);
-        root_table[0] = pte_new(low.0.as_ptr() as usize, 0);
-        root_table[2] = pte_new(ram_l1 as *const Sv39Table as usize, 0);
-    }
-    Some(root as *const Sv39Table as usize)
+    crate::audited::riscv64::create_user_root_tables()
 }
 
 /// Translate a HAL [`MapFlags`] to Sv39 PTE bits. A|D are always
@@ -272,8 +208,8 @@ fn hal_flags_to_sv39(flags: MapFlags) -> u64 {
 /// The riscv64 [`Mmu`] implementation: an Sv39 table rooted at
 /// `root` — the shared kernel root for the boot-time identity map,
 /// or one task's own root for the loader (Phase 9). `map`
-/// allocates its intermediate tables from the static
-/// [`MAP_POOL`]; the mapper only ever walks the table it was
+/// allocates its intermediate tables from the audited
+/// static pool; the mapper only ever walks the table it was
 /// built over, so mapping into a not-yet-loaded per-task root
 /// never touches the live table.
 pub struct RiscvMmu {
@@ -289,15 +225,10 @@ impl RiscvMmu {
         }
     }
 
-    /// Hand out one zeroed L0 table from the static pool, or `None`
-    /// when the pool is empty.
+    /// Hand out one zeroed L0 table from the audited static pool,
+    /// or `None` when the pool is empty.
     fn alloc_table() -> Option<*mut Sv39Table> {
-        let i = MAP_POOL_NEXT.fetch_add(1, Ordering::SeqCst);
-        if i >= MAP_POOL_LEN {
-            return None;
-        }
-        let table = unsafe { &mut *core::ptr::addr_of_mut!(MAP_POOL).cast::<AlignedTable>().add(i) };
-        Some(&mut table.0)
+        crate::audited::riscv64::alloc_map_table()
     }
 }
 
@@ -329,8 +260,6 @@ impl Mmu for RiscvMmu {
     }
 
     fn flush_tlb(&mut self) {
-        unsafe {
-            core::arch::asm!("sfence.vma");
-        }
+        crate::audited::riscv64::flush_tlb();
     }
 }

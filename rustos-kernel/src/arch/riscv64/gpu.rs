@@ -57,8 +57,7 @@
 //! itself is covered by `rustos-storage`'s `SimVirtioGpu`
 //! tests. The live proof is the boot line plus the display.
 
-use rustos_fb::{FrameBufferInfo as FbInfo, Framebuffer, PixelFormat as FbPixelFormat};
-use rustos_storage::ahci::Mmio;
+use rustos_fb::{FrameBufferInfo as FbInfo, PixelFormat as FbPixelFormat};
 use rustos_storage::{GpuError, VirtioGpu, VirtioMmio, VIRTIO_DEV_GPU};
 use rustos_syscall::{ERR_AGAIN, ERR_INVAL, ERR_NOSYS};
 use rustos_tty::Terminal;
@@ -131,56 +130,9 @@ impl From<GpuError> for GpuInitError {
 }
 
 /// MMIO over a virtio-mmio register block, reached through the
-/// Sv39 identity map (VA == PA for device space — the low 1 GiB
-/// is 512 device megapages, see `arch::riscv64::mmu`). The
-/// registers are dword-aligned, so the offset is a dword index.
-/// (A sibling of `disk.rs`'s `PhysMmio`, not a reuse of it: this
-/// module must compile on the host for its `find_gpu_slot`
-/// tests, and `disk.rs` is only aliased for its own tests.)
-struct GpuMmio {
-    base: *mut u8,
-}
-
-impl GpuMmio {
-    /// `base` is the slot's physical address (== its virtual
-    /// address under the identity map).
-    ///
-    /// # Safety
-    ///
-    /// The caller must have the page at `base` mapped as MMIO
-    /// (the identity map covers it — see the module docs).
-    unsafe fn new(base: usize) -> Self {
-        Self { base: base as *mut u8 }
-    }
-}
-
-impl Mmio for GpuMmio {
-    fn read_u32(&mut self, offset: u32) -> u32 {
-        // SAFETY: `base` is a mapped virtio-mmio block (see
-        // `new`), and the offset is a dword inside it — the
-        // driver only ever reads the registers the spec defines.
-        unsafe {
-            core::ptr::read_volatile(
-                (self.base as *const u32).add((offset / 4) as usize),
-            )
-        }
-    }
-
-    fn write_u32(&mut self, offset: u32, value: u32) {
-        // SAFETY: as above.
-        unsafe {
-            core::ptr::write_volatile(
-                (self.base as *mut u32).add((offset / 4) as usize),
-                value,
-            )
-        }
-    }
-}
-
-// The GPU is single-flight polling behind the statics below
-// (one CPU, interrupts off on the syscall path) — the same
-// justification as the disk driver's `PhysMmio`'s `Send`.
-unsafe impl Send for GpuMmio {}
+/// Sv39 identity map. The audited layer owns the raw accesses;
+/// this alias keeps the driver's local name.
+type GpuMmio = crate::audited::Mmio32;
 
 /// The live GPU device, once [`init_gpu`] has run.
 static GPU: Mutex<Option<VirtioGpu<GpuMmio>>> = Mutex::new(None);
@@ -297,14 +249,14 @@ pub fn init_gpu(slots: &[(usize, u32)]) -> Result<GpuInit, GpuInitError> {
         // SAFETY: the identity map covers the virtio slots as
         // device megapages; `base` came from the DTB's
         // `virtio,mmio` node, so it is a real slot.
-        let mmio = unsafe { GpuMmio::new(base) };
+        let mmio = GpuMmio::virtio_from_dtb(base);
         let mut t = VirtioMmio::new(mmio);
         t.probe(VIRTIO_DEV_GPU).ok().map(|p| p.device_id)
     };
     let (slot, base, irq) = find_gpu_slot(slots, probe).ok_or(GpuInitError::NoGpu)?;
     // SAFETY: as above — this is the slot the probe just
     // identified as a GPU.
-    let mmio = unsafe { GpuMmio::new(base) };
+    let mmio = GpuMmio::virtio_from_dtb(base);
     let gpu = VirtioGpu::new(mmio)?;
     let (width, height) = (gpu.width(), gpu.height());
     let addr = gpu.framebuffer_ptr() as usize;
@@ -322,7 +274,7 @@ pub fn init_gpu(slots: &[(usize, u32)]) -> Result<GpuInit, GpuInitError> {
     // unaliased by any other live reference — the terminal is
     // the only writer from here on (the driver only reads the
     // buffer, on transfer).
-    let framebuffer = unsafe { Framebuffer::new(gpu.framebuffer_ptr(), pixels, info) }
+    let framebuffer = crate::audited::device_framebuffer(gpu.framebuffer_ptr(), pixels, info)
         .ok_or(GpuInitError::BadFramebuffer)?;
     let term = Terminal::new(framebuffer);
     let (cols, rows) = (term.cols(), term.rows());
@@ -482,7 +434,7 @@ pub fn blit(pixels: &[u8], x: u32, y: u32, w: u32, h: u32) -> Result<(), i64> {
     // `width*height` u32s, unaliased by any other live reference
     // while the GPU lock is held — the terminal is the only other
     // writer, and the mirror is off after takeover.
-    let fb = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u32, width * height) };
+    let fb = crate::audited::device_framebuffer_pixels_mut(ptr, width * height);
     copy_rect_into(fb, width, pixels, x as usize, y as usize, w as usize, h as usize)?;
     // A failed flush leaves the display stale; the compositor's
     // damage is still tracked, so the next frame retries it.
@@ -673,7 +625,7 @@ mod tests {
             bytes_per_pixel: 4,
             stride: 1024,
         };
-        let fb = unsafe { Framebuffer::new(buf.as_mut_ptr(), buf.len(), info) }.unwrap();
+        let fb = crate::audited::device_framebuffer(buf.as_mut_ptr(), buf.len(), info).unwrap();
         let mut term = Terminal::new(fb);
         assert_eq!((term.cols(), term.rows()), (128, 48));
         term.write_bytes(b"gpu: console mirror live\n");

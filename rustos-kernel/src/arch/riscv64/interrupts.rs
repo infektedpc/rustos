@@ -39,68 +39,27 @@
 //! unreliable on boot23 (it read 0 at load time), so no pid path
 //! trusts it anymore.
 
-use alloc::boxed::Box;
 use alloc::string::String;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use rustos_hal::Cpu;
-#[cfg(target_arch = "riscv64")]
-use rustos_scheduler::context::prepare_initial_stack_riscv_raw;
-use rustos_scheduler::{enter, switch, Context, Task, TaskId, TaskState};
+use rustos_scheduler::{Context, Task, TaskId, TaskState};
 
-/// Host stand-in for `prepare_initial_stack_riscv_raw` (fix round
-/// 10): the real one is `cfg(any(test, target_arch =
-/// "riscv64"))` in the scheduler crate, and a dependency is never
-/// built with `cfg(test)` — so the kernel's host tests cannot see
-/// it. This is the same layout, line for line (13 slots: `ra` =
-/// entry, `s0`..`s11` = 0, top 16-aligned, `sp` = top − 104) —
-/// see `rustos_scheduler::context::prepare_initial_stack_riscv_raw`.
-/// The host twin never switches, so only the returned `sp` and the
-/// written slots matter, and both match.
-#[cfg(not(target_arch = "riscv64"))]
-unsafe fn prepare_initial_stack_riscv_raw(
-    stack: *mut u8,
-    stack_size: usize,
-    entry: u64,
-) -> Option<u64> {
-    const SLOTS: usize = 13;
-    if stack_size < SLOTS * 8 || stack.is_null() {
-        return None;
-    }
-    let top = (stack as usize + stack_size) & !0xF;
-    let rsp = top.checked_sub(SLOTS * 8)?;
-    if rsp < stack as usize {
-        return None;
-    }
-    let slots = rsp as *mut u64;
-    unsafe {
-        slots.add(0).write(entry);
-        for i in 1..SLOTS {
-            slots.add(i).write(0);
-        }
-    }
-    Some(rsp as u64)
-}
-
-use super::frame::{RiscvTrapFrame, TRAP_FRAME_SIZE, USER_ENTRY_SSTATUS};
+#[cfg(test)]
+use super::frame::RiscvTrapFrame;
+use super::frame::{TRAP_FRAME_SIZE, USER_ENTRY_SSTATUS};
 use super::tasks::{scheduler, TOTAL_TICKS};
 use super::RiscvCpu;
 use crate::riscv_println;
 
-// The user-entry stub (see `src/riscv_entry.rs`): the first
-// `switch()` to a user task `ret`s here, and the stub `sret`s
-// into U-mode from the task's trap frame. Declared here, defined
-// in the binary crate — the same pattern as `riscv_trap_entry`
-// in `trap.rs` (the linker resolves it at the final link).
-#[cfg(target_arch = "riscv64")]
-unsafe extern "C" {
-    fn riscv_user_entry();
-}
+// The user-entry stub address comes from the audited layer
+// (defined in the binary crate; the linker resolves it at the
+// final link).
 
-/// Host stand-in for `riscv_user_entry` (fix round 10): the stub
-/// is trap-entry asm in the binary crate, so it has no host
-/// address. The host twin only drives the pid allocation, never
-/// a real first switch — the address is recorded, never called.
+/// Host stand-in for `riscv_user_entry`: the stub is trap-entry
+/// asm in the binary crate, so it has no host address. The host
+/// twin only drives pid allocation, never a real first switch —
+/// the address is recorded, never called.
 #[cfg(not(target_arch = "riscv64"))]
 fn host_user_entry_stub() {}
 
@@ -223,7 +182,7 @@ pub fn scheduler_block_ipc() {
         let Some(next) = scheduler.pick_next() else {
             return;
         };
-        let Some(pair) = (unsafe { scheduler.context_switch(next) }) else {
+        let Some(pair) = crate::audited::context_switch_pointers(&mut scheduler, next) else {
             return;
         };
         if pair.0.is_null() {
@@ -237,16 +196,14 @@ pub fn scheduler_block_ipc() {
         // field and no host switch runs (see `switch_to_task` in
         // `tasks.rs`).
         #[cfg(target_arch = "riscv64")]
-        let satp_root = unsafe { (*pair.1).satp_root };
+        let satp_root = crate::audited::riscv64::context_satp_root(pair.1);
         #[cfg(not(target_arch = "riscv64"))]
         let satp_root = 0u64;
         (pair, satp_root)
     };
     let (from, to) = pair;
     super::tasks::load_task_satp(satp_root);
-    unsafe {
-        switch(from, to);
-    }
+    crate::audited::switch_context(from, to);
 }
 
 /// Wake a task blocked on IPC (`blocked_on` ==
@@ -330,9 +287,7 @@ pub fn exit_current_task(code: i32) {
     };
     notify_init_of_exit(current.0 as u32, code);
     super::tasks::load_task_satp(satp_root);
-    unsafe {
-        enter(to);
-    }
+    crate::audited::enter_context(to);
 }
 
 /// Init's pid, once the kernel has loaded it (Phase 4). 0 means
@@ -467,7 +422,7 @@ pub fn add_user_task(
     let entry = loaded.entry;
     let user_rsp = loaded.user_rsp;
     #[cfg(target_arch = "riscv64")]
-    let stub = riscv_user_entry as *const () as u64;
+    let stub = crate::audited::riscv64::user_entry_addr();
     // Host: no user-entry stub exists (it is trap-entry asm in the
     // binary crate); the address is never dereferenced by the host
     // twin, which only drives the pid allocation below.
@@ -479,22 +434,25 @@ pub fn add_user_task(
     // on its 64 KiB boot stack with a deeper call chain behind it,
     // so the same overflow could bite here — `new_zeroed`
     // allocates the zeroed buffer directly on the heap instead.
-    // (`new_zeroed` initializes every byte, so `assume_init` is
-    // sound; the `unsafe` is the API's requirement, not a risk.)
-    let buf = Box::leak(unsafe { Box::<AlignedBuf>::new_zeroed().assume_init() });
+    // The audited helper allocates the zeroed buffer directly on
+    // the heap; nothing large ever lives on the stack here.
+    let buf = crate::audited::leak_zeroed_task_buffer::<AlignedBuf>();
     let base = buf.0.as_mut_ptr();
     let frame_ptr = base as usize;
-    let stack_ptr = unsafe { base.add(TRAP_FRAME_SIZE) };
-    let sp = unsafe { prepare_initial_stack_riscv_raw(stack_ptr, USER_KERNEL_STACK_SIZE, stub) }
+    let stack_ptr = crate::audited::task_stack_above_trap_frame(base, TRAP_FRAME_SIZE);
+    let sp = crate::audited::riscv64::prepare_user_kernel_stack(stack_ptr, USER_KERNEL_STACK_SIZE, stub)
         .expect("user kernel stack too small");
     let top = frame_ptr as u64 + (USER_KERNEL_STACK_SIZE + TRAP_FRAME_SIZE) as u64;
     // Pre-fill the trap frame for the first `sret` (see the doc
     // comment above). The frame starts zeroed (the buffer is
     // zero-filled), so `gp`/`tp`/the rest stay 0.
-    let frame = unsafe { &mut *(frame_ptr as *mut RiscvTrapFrame) };
+    let frame = crate::audited::riscv64::init_task_trap_frame(
+        frame_ptr,
+        USER_ENTRY_SSTATUS,
+        super::tasks::current_hart(),
+    );
     frame.sepc = entry as usize;
     frame.regs[2] = user_rsp as usize;
-    frame.sstatus = USER_ENTRY_SSTATUS;
     frame.kernel_sp = top as usize;
     // Record the hart in the frame: the trap entry loads `tp`
     // from it on every trap, so a syscall from this task runs its
@@ -507,7 +465,6 @@ pub fn add_user_task(
     // (fix round 10: boot23's `BOOT_HART` read stale, which
     // would have stamped 0 into every user frame and sent every
     // syscall's handler to the wrong scheduler).
-    frame.hart_id = super::tasks::current_hart();
     // Fix round 10 (the boot23 pid collision): the pid comes from
     // the CURRENT hart's scheduler — `scheduler()`, tp-derived —
     // in the same lock scope as the `add_existing` below, never
@@ -636,7 +593,7 @@ mod tests {
             .stack_top;
         let frame_ptr =
             (stack_top - (USER_KERNEL_STACK_SIZE + TRAP_FRAME_SIZE) as u64) as *const RiscvTrapFrame;
-        let hart_id = unsafe { (*frame_ptr).hart_id };
+        let hart_id = crate::audited::riscv64::trap_frame_hart_id(frame_ptr);
         assert_eq!(hart_id, 3);
 
         // The next userspace pids follow in order: sh 4, hello 5.
@@ -649,7 +606,7 @@ mod tests {
         {
             let mut sched = tasks::scheduler().lock();
             let buf = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 8192]));
-            let rsp = unsafe { Task::prepare_stack(buf.as_mut_ptr(), buf.len(), idle_entry_for_test) }
+            let rsp = crate::audited::prepare_task_stack(buf.as_mut_ptr(), buf.len(), idle_entry_for_test)
                 .expect("stack");
             let top = buf.as_ptr() as u64 + buf.len() as u64;
             sched.add_existing(Task::new(

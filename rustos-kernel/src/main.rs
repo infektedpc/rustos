@@ -21,6 +21,12 @@
 
 #![no_std]
 #![no_main]
+// The unsafe split (see `UNSAFE.md`): the binary crate denies raw
+// operations everywhere except the riscv entry assembly module,
+// which must live in this crate for the linker to pull in `_start`
+// and the trap entry.
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 #[cfg(target_arch = "x86_64")]
 extern crate alloc;
@@ -44,6 +50,7 @@ use x86_64::VirtAddr;
 /// `src/riscv_entry.rs`); the Rust side is the library's
 /// `arch::riscv64::start::riscv_kernel_main`.
 #[cfg(target_arch = "riscv64")]
+#[allow(unsafe_code)]
 #[path = "riscv_entry.rs"]
 mod riscv_entry;
 
@@ -103,9 +110,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             .into_option()
             .expect("physical memory mapping was not set up by the bootloader"),
     );
-    let mut mapper = unsafe { memory::init(phys_mem_offset) };
+    let mut mapper = memory::init(phys_mem_offset);
     let mut frame_allocator =
-        unsafe { BootInfoFrameAllocator::init(&boot_info.memory_regions) };
+        BootInfoFrameAllocator::init(&boot_info.memory_regions);
 
     // Map the VGA text buffer before the first VGA write. The
     // bootloader never maps 0xb8000 under UEFI/GOP, so the first
@@ -132,8 +139,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     match boot_info.ramdisk_addr.into_option() {
         Some(addr) => {
             let len = boot_info.ramdisk_len as usize;
-            let src = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
-            match rustos_kernel::fs::install_ramdisk(src) {
+            match rustos_kernel::fs::install_bootloader_ramdisk(addr, len) {
                 Ok(files) => {
                     serial_println!(
                         "fs: ramdisk {} bytes, rustfs, {} files",

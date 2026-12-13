@@ -46,6 +46,12 @@
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(target_arch = "x86_64", feature(abi_x86_interrupt))]
+// The unsafe split: raw operations live only in `crate::audited`
+// (see `src/audited/mod.rs` and `UNSAFE.md`). `deny`, not `forbid`,
+// because the audited module needs its scoped `allow` below;
+// `forbid` cannot be overridden by an inner allow.
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 /// The `alloc` crate: the x86_64 backend's modules (`fs`, `ipc`,
 /// `syscall`, `tasks`, the heap) allocate (`Box`, `Vec`, `format!`,
@@ -64,6 +70,12 @@ extern crate alloc;
 /// skeleton uses it today; the x86_64 backend's rewire to it is
 /// Phases 1–2.
 pub use rustos_hal;
+
+/// The audited layer: the only library module allowed to contain
+/// raw operations. Everything else calls its domain-named
+/// wrappers.
+#[allow(unsafe_code)]
+pub(crate) mod audited;
 
 /// Architecture backends (see the module docs above).
 pub mod arch;

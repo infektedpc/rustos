@@ -42,7 +42,6 @@
 //! trap entry, which Phase 3 already proved).
 
 use alloc::boxed::Box;
-use rustos_storage::ahci::Mmio;
 use rustos_storage::block::{BlockDevice, BlockError};
 use rustos_storage::partition::{find_partition, parse_gpt, PartitionKind};
 use rustos_storage::{VirtioBlkDisk, VirtioError, VIRTIO_DEV_BLK, SECTOR_SIZE};
@@ -116,53 +115,9 @@ impl From<rustos_fs::reader::FsError> for DiskError {
 }
 
 /// MMIO over a virtio-mmio register block, reached through the
-/// Sv39 identity map (VA == PA for device space — the low 1 GiB
-/// is 512 device megapages, see `arch::riscv64::mmu`). The
-/// registers are dword-aligned, so the offset is a dword index.
-struct PhysMmio {
-    base: *mut u8,
-}
-
-impl PhysMmio {
-    /// `base` is the slot's physical address (== its virtual
-    /// address under the identity map).
-    ///
-    /// # Safety
-    ///
-    /// The caller must have the page at `base` mapped as MMIO
-    /// (the identity map covers it — see the module docs).
-    unsafe fn new(base: usize) -> Self {
-        Self { base: base as *mut u8 }
-    }
-}
-
-impl Mmio for PhysMmio {
-    fn read_u32(&mut self, offset: u32) -> u32 {
-        // SAFETY: `base` is a mapped virtio-mmio block (see
-        // `new`), and the offset is a dword inside it — the
-        // driver only ever reads the registers the spec defines.
-        unsafe {
-            core::ptr::read_volatile(
-                (self.base as *const u32).add((offset / 4) as usize),
-            )
-        }
-    }
-
-    fn write_u32(&mut self, offset: u32, value: u32) {
-        // SAFETY: as above.
-        unsafe {
-            core::ptr::write_volatile(
-                (self.base as *mut u32).add((offset / 4) as usize),
-                value,
-            )
-        }
-    }
-}
-
-// The device is single-flight polling behind the DISK_FS mutex
-// (one CPU, interrupts off on the syscall path) — the same
-// justification as the x86 `PhysMmio`'s `Send`.
-unsafe impl Send for PhysMmio {}
+/// Sv39 identity map. The audited layer owns the raw accesses;
+/// this alias keeps the driver's local name.
+type PhysMmio = crate::audited::Mmio32;
 
 /// Find the disk among the DTB's virtio-mmio slots: the first
 /// slot whose `probe` answers with device ID 2. `probe` maps a
@@ -195,7 +150,7 @@ pub fn probe_disk_slot(base: usize) -> Option<u32> {
     // SAFETY: the identity map covers the virtio slots as device
     // megapages (see the module docs); `base` came from the
     // DTB's `virtio,mmio` node, so it is a real slot.
-    let mut t = VirtioMmio::new(unsafe { PhysMmio::new(base) });
+    let mut t = VirtioMmio::new(PhysMmio::virtio_from_dtb(base));
     t.probe(VIRTIO_DEV_BLK).ok().map(|p| p.device_id)
 }
 
@@ -216,7 +171,7 @@ pub fn mount_disk(
     // SAFETY: the identity map covers the virtio slots as device
     // megapages (see the module docs); `virtio_base` came from
     // the DTB's `virtio,mmio` node, so it is a real slot.
-    let mmio = unsafe { PhysMmio::new(virtio_base) };
+    let mmio = PhysMmio::virtio_from_dtb(virtio_base);
     let mut disk = VirtioBlkDisk::new(mmio)?;
     let sectors = disk.sector_count();
     // GPT: the first 34 sectors hold the protective MBR, the

@@ -86,11 +86,7 @@ impl Timer for RiscvTimer {
         // does. On the host (tests) there is no CSR: 0.
         #[cfg(target_arch = "riscv64")]
         {
-            let t: u64;
-            unsafe {
-                core::arch::asm!("csrr {}, time", out(reg) t);
-            }
-            t
+            crate::audited::riscv64::read_time()
         }
         #[cfg(not(target_arch = "riscv64"))]
         {
@@ -106,9 +102,7 @@ impl Timer for RiscvTimer {
                 // CPU without Sstc raises an illegal-instruction
                 // exception — hence the DTB detection, never a
                 // probe-and-pray.
-                unsafe {
-                    core::arch::asm!("csrw stimecmp, {}", in(reg) deadline);
-                }
+                crate::audited::riscv64::write_stimecmp(deadline);
             } else {
                 // SBI TIME fallback: one ecall per arm. Log a
                 // failure instead of silently discarding it (fix
