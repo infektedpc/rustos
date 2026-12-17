@@ -9,10 +9,9 @@
 //! screen rows, as text (see
 //! [`crate::term::Terminal::document_text`]); a document line
 //! is numbered 0 for the oldest scrollback line. Matching is
-//! a case-insensitive substring search — the font folds
-//! lowercase to uppercase on render anyway, so a
-//! case-sensitive search would be unfindable for lowercase
-//! text — and matches within one line never overlap (a match
+//! a case-insensitive substring search — matching ignores
+//! case by design, so "hello" finds "HELLO" and "Hello"
+//! alike — and matches within one line never overlap (a match
 //! consumes its span, like `less`).
 //!
 //! Search runs from an anchor — the document line at the top

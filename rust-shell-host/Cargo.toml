@@ -1,0 +1,33 @@
+[package]
+name = "rust-shell-host"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS host for the tok-ui web-component shell: frame intake, cursor compositing, scanout, seat-input forwarding, timer ticks."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rust_shell_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rust-shell-host"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.9"
+# DRM/KMS modesetting + dumb-buffer scanout, same pure-Rust crate
+# rust-compositor uses. Deliberately NOT a rust-compositor
+# dependency: that would drag wgpu/Wayland into the shell host.
+# The small modeset/attach path is duplicated here until it is
+# extracted into a shared crate (see README seams).
+drm = "0.14"
+# Token fd plumbing for spawning the runtime (dup2 to fd 3).
+nix = { version = "0.31", features = ["fs", "process"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

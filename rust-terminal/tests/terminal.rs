@@ -462,11 +462,12 @@ fn terminal_clear_screen() {
     });
     assert!(shown, "terminal window never appeared in the frame");
 
-    // 'h' glyph row 3 is 11111 (all set): pixel (194, 190)
-    // is white while "hello" is on row 0. 'w' glyph row 3 is
-    // 10101: the same pixel is dark once "world" replaced it,
-    // while 'w' row 0 col 0 keeps (192, 184) white.
-    let (hx, hy) = cell_px(0, 0, 1, 3);
+    // Lowercase 'h' glyph row 2 is 11110 (col 1 set):
+    // pixel (194, 188) is white while "hello" is on row 0.
+    // Lowercase 'w' glyph row 2 is 10001: the same pixel
+    // is dark once "world" replaced it, while 'w' row 2
+    // col 0 keeps (192, 188) white.
+    let (hx, hy) = cell_px(0, 0, 1, 2);
     let hello = step_until(&mut comp, Duration::from_secs(5), |c| {
         last_frame_pixels(c)
             .map(|px| px_at(&px, 1024, hx, hy) == WHITE)
@@ -475,7 +476,7 @@ fn terminal_clear_screen() {
     assert!(hello, "\"hello\" never appeared");
     let cleared = step_until(&mut comp, Duration::from_secs(5), |c| {
         last_frame_pixels(c)
-            .map(|px| px_at(&px, 1024, hx, hy) == DARK && px_at(&px, 1024, 192, 184) == WHITE)
+            .map(|px| px_at(&px, 1024, hx, hy) == DARK && px_at(&px, 1024, 192, 188) == WHITE)
             .unwrap_or(false)
     });
     assert!(cleared, "ESC[2J did not clear the screen");
@@ -820,14 +821,15 @@ fn terminal_scrollback_search_no_match() {
     assert!(has_scrollback, "scrollback never appeared");
 
     // `/zzz`: no line contains it. The prompt shows
-    // "/zzz  no match" — 'n' at prompt cell 6, glyph row 0
-    // col 0 set — and the view stays at the live bottom
-    // (the thumb never leaves the bottom of the bar).
+    // "/zzz  no match" — 'n' at prompt cell 6, glyph row 2
+    // col 0 set (lowercase 'n' is x-height) — and the view
+    // stays at the live bottom (the thumb never leaves the
+    // bottom of the bar).
     key(&input_writer, 53); // '/'
     type_str(&input_writer, "zzz");
     let no_match = step_until(&mut comp, Duration::from_secs(5), |c| {
         last_frame_pixels(c)
-            .map(|px| px_at(&px, 1024, 264, 562) == WHITE && thumb_at_bottom(&px))
+            .map(|px| px_at(&px, 1024, 264, 566) == WHITE && thumb_at_bottom(&px))
             .unwrap_or(false)
     });
     assert!(
@@ -847,7 +849,7 @@ fn terminal_scrollback_search_no_match() {
     key(&input_writer, 1); // Esc
     let cancelled = step_until(&mut comp, Duration::from_secs(5), |c| {
         last_frame_pixels(c)
-            .map(|px| px_at(&px, 1024, 264, 562) == DARK)
+            .map(|px| px_at(&px, 1024, 264, 566) == DARK)
             .unwrap_or(false)
     });
     assert!(cancelled, "Esc did not clear the \"no match\" prompt");

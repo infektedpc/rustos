@@ -1,7 +1,9 @@
 //! The backend seam: what the compositor needs from a display.
 //!
-//! One trait, two implementations. [`RealBackend`](crate::RealBackend)
-//! does the real DRM/KMS + wgpu work; [`MockBackend`](crate::MockBackend)
+//! One trait, three implementations. [`RealBackend`](crate::RealBackend)
+//! does the real DRM/KMS + wgpu work; [`SoftwareBackend`](crate::SoftwareBackend)
+//! does the same DRM/KMS work with CPU rasterizing;
+//! [`MockBackend`](crate::MockBackend)
 //! runs the same frame loop headlessly. The display backend is the
 //! only thing that differs between them: fd intake, input parsing,
 //! and the seat-switch re-request are identical in both modes.

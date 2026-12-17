@@ -98,6 +98,18 @@ impl Frame {
     /// pastes the images into the readback buffer before scanout.
     pub fn rasterize(&self, width: u32, height: u32) -> Vec<u8> {
         let mut px = vec![0u8; (width as usize) * (height as usize) * 4];
+        self.rasterize_into(&mut px, width, height);
+        px
+    }
+
+    /// Rasterize into an existing RGBA buffer, row-major. The
+    /// buffer must hold at least `width * height * 4` bytes; only
+    /// that many are written. The software backend reuses one
+    /// buffer across frames instead of allocating per present.
+    pub fn rasterize_into(&self, px: &mut [u8], width: u32, height: u32) {
+        let len = (width as usize) * (height as usize) * 4;
+        assert!(px.len() >= len, "rasterize_into buffer too small");
+        let px = &mut px[..len];
         for chunk in px.as_chunks_mut::<4>().0 {
             chunk[0] = self.background.r;
             chunk[1] = self.background.g;
@@ -119,8 +131,7 @@ impl Frame {
                 }
             }
         }
-        self.blit_images_into(&mut px, width, height, (width as usize) * 4);
-        px
+        self.blit_images_into(px, width, height, (width as usize) * 4);
     }
 
     /// Paste the frame's images into an existing RGBA buffer of
@@ -287,6 +298,30 @@ mod tests {
         assert_eq!(px_at(&px, 4, 1, 0), [0xFF, 0x00, 0x00, 255]);
         assert_eq!(px_at(&px, 4, 2, 1), [0xFF, 0x00, 0x00, 255]);
         assert_eq!(px_at(&px, 4, 3, 1), [0x00, 0x00, 0x00, 255]);
+    }
+
+    #[test]
+    fn rasterize_into_matches_rasterize_and_repaints() {
+        let f = Frame {
+            background: Color::rgb(0x00_00_00),
+            rects: vec![Rect {
+                x: 1,
+                y: 0,
+                w: 2,
+                h: 2,
+                color: Color::rgb(0x3E_88_FF),
+            }],
+            images: vec![],
+        };
+        let want = f.rasterize(4, 2);
+        // Same pixels into a reused buffer.
+        let mut buf = vec![0u8; 4 * 2 * 4];
+        f.rasterize_into(&mut buf, 4, 2);
+        assert_eq!(buf, want);
+        // Repaint over garbage: no stale pixels survive.
+        buf.fill(0xAA);
+        f.rasterize_into(&mut buf, 4, 2);
+        assert_eq!(buf, want);
     }
 
     #[test]

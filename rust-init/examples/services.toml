@@ -80,7 +80,8 @@ restart = "OnFailure"
 # Wayland connect until the compositor's socket appears. The
 # launcher lists it, so Enter on its row starts it; it quits
 # when its shell exits. (In the QEMU guest it needs a shell in
-# the initramfs first — the current one has no `/bin/sh` yet.)
+# the initramfs — a static BusyBox as `/bin/sh`, packed by the
+# `rust-initramfs` crate at the repo root; see its README.)
 
 
 [[service]]

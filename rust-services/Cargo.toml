@@ -1,0 +1,36 @@
+[package]
+name = "rust-services"
+version = "0.1.0"
+edition = "2021"
+description = "RustOS hardware services layer: capability-gated JSON message protocol (files, processes, system, seat) for the web-component shell, same messages on the box and (later) over the internet."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "rust_services"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rust-services"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+# JSON on both doors: browsers speak it natively, so the local
+# Unix-socket door and the future WebSocket door share one wire
+# format. (initctl uses postcard because it is local-only; this
+# layer is deliberately different — see README.)
+serde_json = "1.0"
+toml = "0.9"
+# kill(2) for process.kill / disconnect cleanup without a libc dep.
+rustix = { version = "0.38", features = ["process"] }
+# PTY allocation/resize, matching rust-terminal's nix precedent.
+# openpty (not forkpty): the daemon is multithreaded, so the child
+# is spawned with Command + pre_exec setsid/TIOCSCTTY instead of
+# forking the whole daemon.
+nix = { version = "0.31", features = ["term", "ioctl", "signal", "process", "fs"] }
+
+[profile.release]
+opt-level = "z"     # Optimize for binary size
+lto = true          # Link-time optimization
+codegen-units = 1
+strip = true

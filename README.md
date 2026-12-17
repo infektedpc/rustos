@@ -12,6 +12,7 @@ Linux PID 1 prototype for the Linux-compatible direction.
 - `rustos-hal`, `rustos-scheduler`, `rustos-memory`, `rustos-drivers`, `rustos-storage`, `rustos-fs`, `rustos-net`, `rustos-ipc`, `rustos-syscall`, `rustos-libc` — kernel-side crates
 - `rustos-sh`, `rustos-hello`, `rustos-coreutils`, `rustos-init`, `rustos-compositor`, `rustos-gui`, `rustos-terminal`, `rustos-fb`, `rustos-tty` — userspace and desktop
 - `rust-init` — Linux userspace PID 1 prototype (polling + rustix, service supervision, TOML manifests). Linux-targeted; not part of the bare-metal kernel boot.
+- `rust-initramfs` — Linux-target initramfs tool: builds and checks the `newc` cpio initramfs (static `/init` + static BusyBox `/bin/sh`) the Linux session stack boots from. Linux-targeted; not part of the bare-metal kernel boot.
 - `rustos-bootloader`, `rustos-image`, `rustos-installer`, `rustos-runner`, `rustos-toolchain`, `rustos-users`, `rustos-power`, `rustos-process`, `rustos-interrupts`, `rustos-netapps`, `rustos-nic`, `rustos-nvme`, `rustos-usb` — the rest of the toolset
 
 ## State

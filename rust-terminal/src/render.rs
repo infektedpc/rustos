@@ -443,12 +443,13 @@ mod tests {
         assert_eq!(pixel_at(&px, 240, 0, 0), SEARCH_CURRENT);
         // Row 2 is the other match: the same pixel is purple.
         assert_eq!(pixel_at(&px, 240, 0, 28), SEARCH_OTHER);
-        // Row 1 ("banana") has no match: 'B' glyph row 0 is
-        // 11110, so col 4 is a gap pixel — dark grey.
+        // Row 1 ("banana") has no match: 'b' glyph row 0 is
+        // 10000, so col 4 is a gap pixel — dark grey.
         assert_eq!(pixel_at(&px, 240, 8, 14), DEFAULT_BG);
         // Inside the match the glyph still draws in the cell's
-        // foreground: 'a' glyph col 1 row 0 is set, white.
-        assert_eq!(pixel_at(&px, 240, 2, 0), DEFAULT_FG);
+        // foreground: lowercase 'a' glyph col 1 row 2 is set,
+        // white (x-height, so row 2, not row 0).
+        assert_eq!(pixel_at(&px, 240, 2, 4), DEFAULT_FG);
         // A cell past the match span keeps its own colors:
         // cell (5,0) is the space after "apple", dark grey.
         assert_eq!(pixel_at(&px, 240, 60, 0), DEFAULT_BG);
@@ -469,18 +470,18 @@ mod tests {
         let px = render_search(&term, Some(&search), 240, 70);
         assert_eq!(pixel_at(&px, 240, 8, 56), DEFAULT_FG);
         assert_eq!(pixel_at(&px, 240, 100, 56), DEFAULT_FG);
-        // The query text renders too: 'a' (folded to 'A') at
-        // cell (1,4), glyph row 0 col 1 set.
-        assert_eq!(pixel_at(&px, 240, 14, 56), DEFAULT_FG);
+        // The query text renders too: lowercase 'a' at
+        // cell (1,4), glyph row 2 col 1 set (x-height).
+        assert_eq!(pixel_at(&px, 240, 14, 60), DEFAULT_FG);
         // The block cursor sits right after the query, at cell
         // (6,4): the whole cell is the inverted foreground.
         assert_eq!(pixel_at(&px, 240, 72, 56), DEFAULT_FG);
         // Without a search the last row is blank (the cursor
         // sits at (0,4), so the check pixel is in cell (1,4),
         // not the cursor cell): 'cherry' is on row 3, 'c'
-        // glyph row 0 col 1 set at cell (0,3).
+        // glyph row 2 col 1 set at cell (0,3).
         let px = render(&term, 240, 70);
-        assert_eq!(pixel_at(&px, 240, 2, 42), DEFAULT_FG);
+        assert_eq!(pixel_at(&px, 240, 2, 46), DEFAULT_FG);
         assert_eq!(pixel_at(&px, 240, 14, 56), DEFAULT_BG);
     }
 
@@ -493,9 +494,9 @@ mod tests {
         search.set_query("zzz".to_string(), &doc);
         assert_eq!(search.status(), "no match");
         // "/zzz  no match": the status starts at cell 6, 'n'
-        // glyph row 0 col 0 set.
+        // glyph row 2 col 0 set (lowercase 'n' is x-height).
         let px = render_search(&term, Some(&search), 240, 56);
-        assert_eq!(pixel_at(&px, 240, 72, 42), DEFAULT_FG);
+        assert_eq!(pixel_at(&px, 240, 72, 46), DEFAULT_FG);
     }
 
     #[test]
@@ -511,10 +512,11 @@ mod tests {
         assert_eq!(search.status(), "1 of 1");
         // "/" + "f" + "  1 of 1": the status '1' is at cell
         // 4, glyph row 0 col 2 set; the query tail 'f' is at
-        // cell 1, glyph row 0 col 1 set.
+        // cell 1, glyph row 0 col 2 set (lowercase 'f',
+        // ascender: row 0 is 00110).
         let px = render_search(&term, Some(&search), 120, 28);
         assert_eq!(pixel_at(&px, 120, 52, 14), DEFAULT_FG);
-        assert_eq!(pixel_at(&px, 120, 14, 14), DEFAULT_FG);
+        assert_eq!(pixel_at(&px, 120, 16, 14), DEFAULT_FG);
     }
 
     #[test]

@@ -11,7 +11,7 @@ kernel, so it builds and tests on an ordinary Linux host.
 
 ## What it does
 
-- **Stage 0 mounts** — mounts `/proc`, `/sys`, `/dev`, `/tmp` (a
+- **Stage 0 mounts** — mounts `/proc`, `/sys`, `/dev`, `/dev/pts`, `/tmp` (a
   failed mount is a warning, never fatal).
 - **signalfd + epoll** — SIGCHLD/SIGTERM/SIGINT are blocked and
   routed through a signalfd into a single-threaded `polling` loop
@@ -384,6 +384,15 @@ same way (`rust-init`, `initctl`, `rust-seat`, `seat-request`,
 `fd-probe`) — every one of them must come out static, since any
 of them may end up in the initramfs.
 
+Packing the initramfs itself is the `rust-initramfs` crate's
+job (repo root): `scripts/new-rootfs.sh` makes the skeleton,
+drop the static binaries into `bin/` (plus a static BusyBox
+as `bin/busybox` — see `rust-initramfs/scripts/
+fetch-busybox.sh`), then `rust-initramfs check` and `build`.
+It refuses a rootfs whose `/init` or `/bin/sh` is missing
+or dynamically linked, so the `-2` failure above is caught
+on the host instead of at boot.
+
 ## initctl
 
 The control socket is `/run/rust-init.sock` by default
@@ -432,7 +441,7 @@ cargo run -- --manifest examples/services.toml --no-mount
 ```
 
 `--no-mount` skips the Stage 0 mounts (on a dev host they would
-stack mounts on the live `/proc`, `/sys`, `/dev`, `/tmp`).
+stack mounts on the live `/proc`, `/sys`, `/dev`, `/dev/pts`, `/tmp`).
 Send SIGTERM to stop it; it terminates its services and exits.
 It never reboots unless it really is PID 1 — see the deviations.
 

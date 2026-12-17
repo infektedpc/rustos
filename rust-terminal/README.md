@@ -28,9 +28,16 @@ itself). A program that cannot be exec'd exits 127 and the
 terminal quits on the resulting EOF.
 
 In the QEMU guest the terminal needs a shell in the
-initramfs (`/bin/sh` — BusyBox): the current initramfs has
-no shell yet, so the terminal can only run on a dev host
-until that lands.
+initramfs (`/bin/sh` — BusyBox). That is now provided by
+the `rust-initramfs` crate at the repo root: it packs a
+static BusyBox as `/bin/sh` (plus `rust-init` as `/init`
+and the rest of the session stack) into a `newc` cpio
+initramfs, and refuses to pack a dynamically linked
+`/bin/sh` — a bare initramfs has no loader. See
+`rust-initramfs/README.md` for the layout and how to get
+the BusyBox binary. Until a guest is actually booted with
+that initramfs on QEMU, the terminal can still only be
+proven end-to-end on a dev host.
 
 ## The window
 
@@ -38,9 +45,9 @@ Pluto colors on a dark grey base (`#2E2E2E`): white text on
 `#2E2E2E`, SGR colors from the basic 8 (see below). Text is
 the launcher's built-in 5x7 bitmap font, reused from the
 `rust-shell` crate as a path dependency — one source of
-truth, not a second copy. It is uppercase-only on purpose
-(lowercase folds to uppercase, so `hello` renders as
-`HELLO`); a real font stack is a later piece.
+truth, not a second copy. Lowercase letters are real
+x-height glyphs, so `hello` renders as `hello`; a real font
+stack is a later piece for non-ASCII text.
 
 One cell is a glyph at scale 2: 12 px wide by 14 px tall, so
 a 640x400 window is 53 columns by 28 rows. The cursor is a
@@ -95,10 +102,9 @@ newer output:
   the next match, **Esc** cancels the search and returns to
   the live bottom. A second `/` is just a query character —
   Esc is the one cancel key.
-- Matches are case-insensitive substring matches (the font
-  folds lowercase to uppercase on render anyway, so a
-  case-sensitive search would be unfindable for lowercase
-  text); matches within one line never overlap.
+- Matches are case-insensitive substring matches (matching
+  ignores case by design); matches within one line never
+  overlap.
 - The **current match** is highlighted in Pluto accent blue
   `#3E88FF`, **other matches** in ext purple `#CF7DFF` — the
   highlight comes from the live ring contents, recomputed on

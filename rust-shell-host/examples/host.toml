@@ -1,0 +1,28 @@
+# Example rust-shell-host config. Token is NOT in this file:
+# token_env names an environment variable, token_file a file
+# only the host reads. The host passes it to the runtime on
+# fd 3, never argv, never to components.
+width = 960
+height = 640
+runtime_socket = "/run/rust-shell-host-runtime.sock"
+input_socket = "/run/rust-shell-host-input.sock"
+tick_ms = 250
+
+# Sandbox: mock scanout + PPM of each presented frame.
+scanout = "mock"
+ppm_out = "/tmp/rust-shell-host-presented.ppm"
+# On hardware instead:
+# scanout = "drm"
+# gpu_fd = 3            # rust-init SeatAccess(gpu), manifest order
+# drm_card = "/dev/dri/card0"   # bring-up alternative
+
+# Legacy one-shot adapter (today's scripted runtime).
+services_socket = "/run/rust-services.sock"
+runtime_bin = "/home/erin/workspace/tok-ui/runtime/runtime"
+shell_dir = "/home/erin/workspace/tok-ui/runtime/shell"
+prelude = "/home/erin/workspace/tok-ui/runtime/prelude.js"
+tokui_bin = "/home/erin/workspace/tok-ui/tokui"
+frame_prefix = "/tmp/rust-shell-host-frame"
+roots = ["/home/erin"]
+token_env = "TOK_UI_TOKEN"
+# token_file = "/run/tok-ui-token"

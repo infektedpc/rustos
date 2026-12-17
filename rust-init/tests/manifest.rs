@@ -29,7 +29,7 @@ fn manifest_builds_supervisor() {
 #[test]
 fn example_manifest_loads() {
     let manifest = Manifest::from_file("examples/services.toml").unwrap();
-    assert_eq!(manifest.service.len(), 4);
+    assert_eq!(manifest.service.len(), 5);
     assert_eq!(manifest.service[0].name, "seat-manager");
     assert_eq!(manifest.service[0].exec, "rust-seat");
     assert_eq!(

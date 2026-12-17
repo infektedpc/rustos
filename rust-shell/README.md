@@ -34,10 +34,11 @@ selected row filled `#3E88FF`, and a footer with the keys and
 the status line (last launch result or error).
 
 Text is a built-in 5x7 bitmap font — no font files to ship in
-the initramfs, and every glyph is pixel-testable. It is
-uppercase-only on purpose (lowercase folds to uppercase, so
-`seat-manager` renders as `SEAT-MANAGER`); a real font stack
-is a later piece if the launcher ever needs mixed case.
+the initramfs, and every glyph is pixel-testable. Lowercase
+letters are real x-height glyphs (ascenders reach the top
+row, descenders the bottom), so `seat-manager` renders as
+`seat-manager`; a real font stack is a later piece if the
+launcher ever needs non-ASCII text.
 
 The clock is UTC, not local time: the initramfs has no
 timezone database, and a clock that is honest about being UTC

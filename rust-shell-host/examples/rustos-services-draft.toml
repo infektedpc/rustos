@@ -1,0 +1,37 @@
+# DRAFT rust-init manifest entries for the tok-ui shell.
+# NOT wired into rust-initramfs yet — see README "Initramfs /
+# services wiring" for what the rootfs still lacks (binaries,
+# shell components, configs, token provisioning). Schema is the
+# real rust-init manifest schema: after + ready_socket +
+# SeatAccess capabilities are enforced by the supervisor.
+#
+# SeatAccess fds arrive in manifest order starting at fd 3:
+# gpu = fd 3, input0 = fd 4. The host config must match
+# (gpu_fd = 3). Input fd ownership/translation (evdev -> NDJSON
+# seat events on the host input socket) is the on-box seam:
+# either the compositor forwards, or the host grows an evdev
+# reader for fd 4.
+
+seat_socket = "/run/seat.sock"
+
+[[service]]
+name = "seat-manager"
+exec = "rust-seat"
+args = ["--gpu", "/dev/dri/card0", "--input", "/dev/input/event0"]
+restart = "Always"
+ready_socket = "/run/seat.sock"
+
+[[service]]
+name = "rust-services"
+exec = "rust-services"
+args = ["--socket", "/run/rust-services.sock", "--config", "/etc/rust-services/config.toml"]
+restart = "Always"
+ready_socket = "/run/rust-services.sock"
+
+[[service]]
+name = "shell-host"
+exec = "rust-shell-host"
+args = ["--config", "/etc/rust-shell-host/host.toml", "serve"]
+after = ["seat-manager", "rust-services"]
+restart = "OnFailure"
+capabilities = ["SeatAccess(gpu)", "SeatAccess(input0)"]

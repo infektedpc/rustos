@@ -78,14 +78,31 @@ piece, not a rewrite of this one.
 ## The backend seam
 
 `Backend` (`src/backend.rs`): `init(gpu_fd)`,
-`present(frame)`, `shutdown()`. Two implementations:
+`present(frame)`, `shutdown()`. Three implementations:
 
 - `RealBackend` — DRM modeset + dumb buffer + wgpu render +
   readback (above). `init` on a non-DRM fd fails cleanly.
+- `SoftwareBackend` — the same DRM modeset + dumb buffer, but
+  the frame is painted on the CPU (`Frame::rasterize_into` into
+  a reused RGBA buffer, copied RGBA -> XRGB into the dumb
+  buffer). No wgpu, no Vulkan, no GL libraries: it runs anywhere
+  a DRM card exists — the QEMU guest, risky's 2D GPU, real
+  hardware with no GPU stack. It draws every rect (the shader
+  caps at 8) and reuses one RGBA buffer instead of allocating
+  per frame.
 - `MockBackend` — validates the GPU fd and records every frame
   it is asked to present. This is what the tests and the
   dev-host smoke test run: this VM has no GPU, no wgpu adapter,
   and no DRM.
+
+The binary tries the real backend first; when `init` fails
+with `no wgpu adapter` (a guest with no Vulkan/GL stack — the
+2026-12-09 QEMU boot), it drops the real backend and starts
+the software backend on a duplicate of the GPU fd instead.
+No services.toml change, no flag: the log line is
+`[compositor] backend drm+cpu up: 1024x768`. Any other `init`
+failure (no GPU fd, no connector, modeset failure) stays
+fatal — the software backend would fail the same way.
 
 The mock replaces **only the display**. Fd intake, input
 parsing, and the seat-switch re-request are identical in both
