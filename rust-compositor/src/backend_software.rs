@@ -22,7 +22,7 @@ use drm::control::framebuffer;
 use drm::control::Device as ControlDevice;
 
 use crate::backend::Backend;
-use crate::drm::{attach_scanout, disable_crtc, modeset, DrmCard, Modeset};
+use crate::drm::{attach_scanout, disable_crtc, flush_scanout, modeset, DrmCard, Modeset};
 use crate::frame::Frame;
 
 pub struct SoftwareBackend {
@@ -123,7 +123,9 @@ impl Backend for SoftwareBackend {
             dst,
             dumb_pitch,
         );
-        Ok(())
+        drop(mapping);
+        let fb = self.fb.ok_or("software backend not initialized")?;
+        flush_scanout(card, fb, self.width, self.height)
     }
 
     fn shutdown(&mut self) {

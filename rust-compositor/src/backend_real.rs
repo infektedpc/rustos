@@ -26,7 +26,7 @@ use drm::control::framebuffer;
 use drm::control::Device as ControlDevice;
 
 use crate::backend::Backend;
-use crate::drm::{attach_scanout, disable_crtc, modeset, DrmCard, Modeset};
+use crate::drm::{attach_scanout, disable_crtc, flush_scanout, modeset, DrmCard, Modeset};
 use crate::frame::Frame;
 
 /// Maximum rectangles the shader takes in one frame. The first
@@ -405,7 +405,8 @@ impl Backend for RealBackend {
         drop(mapping);
         drop(data);
         readback.unmap();
-        Ok(())
+        let fb = self.fb.ok_or("real backend not initialized")?;
+        flush_scanout(card, fb, self.width, self.height)
     }
 
     fn shutdown(&mut self) {

@@ -131,6 +131,29 @@ pub fn attach_scanout(
     Ok((dumb, fb))
 }
 
+/// Tell the kernel the scanout framebuffer changed. Writing
+/// pixels into the dumb buffer is not enough on virtio-gpu:
+/// without a dirty-fb notification (or a page flip) the host
+/// keeps showing the initial black scanout forever — proven
+/// on-box 2026-12-18, compositor up and windows mapped with a
+/// black QEMU window. Full-frame clip; damage tracking is a
+/// later refinement.
+pub fn flush_scanout(
+    card: &DrmCard,
+    fb: drm::control::framebuffer::Handle,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    let clip = drm::control::ClipRect::new(
+        0,
+        0,
+        width.min(u16::MAX as u32) as u16,
+        height.min(u16::MAX as u32) as u16,
+    );
+    card.dirty_framebuffer(fb, &[clip])
+        .map_err(|e| format!("cannot mark framebuffer dirty: {e}"))
+}
+
 /// Disable a CRTC (best effort; used on shutdown).
 pub fn disable_crtc(card: &DrmCard, crtc: crtc::Handle) {
     let _ = card.set_crtc(crtc, None, (0, 0), &[], None);
