@@ -3,9 +3,14 @@
 //! Modes:
 //! - `serve` (default): live runtime socket + seat-input socket
 //!   + ticker, presenting to mock/DRM scanout per config.
+//!     With `spawn_runtime` + evdev input fds this is the
+//!     desktop boot shape: host owns GPU/input, spawns runtime.
 //! - `legacy-once`: spawn today's scripted tok-ui runtime once
 //!   with translated `--event` specs, present its final frame.
-//!   Proof/demo path until the runtime grows the live socket.
+//! - `provision`: per-boot token generation (one-shot init
+//!   service): writes hash-only rust-services config + host
+//!   token file under /run. No token is ever baked into an
+//!   image or printed.
 
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
@@ -19,7 +24,8 @@ use rust_shell_host::scanout::{DrmScanout, MockScanout, Scanout};
 fn usage() -> ExitCode {
     eprintln!(
         "usage: rust-shell-host --config PATH [serve]\n\
-         \x20      rust-shell-host --config PATH legacy-once [--event JSON]..."
+         \x20      rust-shell-host --config PATH legacy-once [--event JSON]...\n\
+         \x20      rust-shell-host provision [--services-config PATH] [--token-file PATH]"
     );
     ExitCode::from(2)
 }
@@ -54,13 +60,22 @@ fn main() -> ExitCode {
     let mut config_path: Option<PathBuf> = None;
     let mut mode = "serve".to_string();
     let mut events: Vec<SeatEvent> = Vec::new();
+    let mut provision_paths = rust_shell_host::provision::ProvisionPaths::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => match args.next() {
                 Some(path) => config_path = Some(PathBuf::from(path)),
                 None => return usage(),
             },
-            "serve" | "legacy-once" => mode = arg,
+            "--services-config" => match args.next() {
+                Some(path) => provision_paths.services_config = PathBuf::from(path),
+                None => return usage(),
+            },
+            "--token-file" => match args.next() {
+                Some(path) => provision_paths.token_file = PathBuf::from(path),
+                None => return usage(),
+            },
+            "serve" | "legacy-once" | "provision" => mode = arg,
             "--event" => match args.next() {
                 Some(text) => match serde_json::from_str::<SeatEvent>(&text) {
                     Ok(event) => events.push(event),
@@ -73,6 +88,15 @@ fn main() -> ExitCode {
             },
             _ => return usage(),
         }
+    }
+    if mode == "provision" {
+        return match rust_shell_host::provision::provision(&provision_paths) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("[shell-host] provision failed: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     let Some(config_path) = config_path else {
         return usage();

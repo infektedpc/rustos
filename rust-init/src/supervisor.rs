@@ -170,6 +170,13 @@ pub struct ManagedService {
     /// How this service last exited, if it has exited
     /// ("exit code 1", "killed by signal 15", ...).
     pub last_exit: Option<String>,
+    /// True when a one-shot service (`restart = "Never"`) has
+    /// exited with code 0: its work is done, so dependents'
+    /// `after` is satisfied even though no process is running
+    /// (e.g. per-boot token provisioning before rust-services).
+    /// A failed one-shot is NOT completed — dependents stay
+    /// visibly blocked. Cleared on (re)spawn.
+    pub completed: bool,
     /// Why the last spawn attempt failed, if it did ("cannot open
     /// device /dev/...: ...", "No such file or directory", ...).
     /// `start_service` hands this back so an operator — human or
@@ -256,6 +263,7 @@ impl Supervisor {
                     restarts: 0,
                     stopped: false,
                     last_exit: None,
+                    completed: false,
                     last_error: None,
                 })
                 .collect(),
@@ -305,10 +313,21 @@ impl Supervisor {
     /// and, if it declares a `ready_socket`, that socket path
     /// exists. A service that has exited is never ready, even if a
     /// stale socket file lingers — readiness is about the live
-    /// process, not the leftover file.
+    /// process, not the leftover file. The one exception is a
+    /// completed one-shot (`restart = "Never"`, exit code 0):
+    /// its work product is the readiness (e.g. provisioned
+    /// token files), and a declared `ready_socket` path must
+    /// still exist.
     pub fn is_ready(&self, idx: usize) -> bool {
         let svc = &self.services[idx];
-        if svc.child.is_none() {
+        // A one-shot is ready only when completed: while it is
+        // still running its work product does not exist yet, so
+        // dependents must keep waiting (provision -> services).
+        if svc.config.restart == RestartPolicy::Never {
+            if !svc.completed {
+                return false;
+            }
+        } else if svc.child.is_none() {
             return false;
         }
         match &svc.config.ready_socket {
@@ -571,6 +590,7 @@ impl Supervisor {
                 svc.restart_at = None;
                 svc.restarts += 1;
                 svc.last_error = None;
+                svc.completed = false;
                 // A (re)spawn clears the operator-stopped flag: this
                 // service is running again by definition.
                 svc.stopped = false;
@@ -649,6 +669,12 @@ impl Supervisor {
         };
         // Record how it died for `initctl status`, whatever happens next.
         self.services[idx].last_exit = Some(format_wait_status(status));
+        // One-shot completion: restart=Never + exit 0 means the
+        // work is done and dependents may proceed.
+        if policy == RestartPolicy::Never && status.exited() && status.exit_status() == Some(0) {
+            self.services[idx].completed = true;
+            println!("[init] {name} completed (one-shot)");
+        }
         // A service the operator stopped stays stopped: the policy
         // must not respawn it. (The stop path already removed it
         // from the pid map, so this is defense-in-depth.)

@@ -1,7 +1,7 @@
-# DRAFT rust-init manifest entries for the tok-ui shell.
-# NOT wired into rust-initramfs yet — see README "Initramfs /
-# services wiring" for what the rootfs still lacks (binaries,
-# shell components, configs, token provisioning). Schema is the
+# SUPERSEDED 2026-12-18: the wired desktop manifest is
+# rust-initramfs/rootfs/etc/rust-init/services.toml (adds the
+# provision one-shot + second input node). Kept for history.
+# Schema is the
 # real rust-init manifest schema: after + ready_socket +
 # SeatAccess capabilities are enforced by the supervisor.
 #

@@ -474,7 +474,7 @@ fn spawn_order_follows_after_not_manifest_order() {
             "compositor",
             "/bin/sleep",
             &["60"],
-            RestartPolicy::Never,
+            RestartPolicy::OnFailure,
             &["seat-manager"],
             None,
         ),
@@ -482,7 +482,7 @@ fn spawn_order_follows_after_not_manifest_order() {
             "seat-manager",
             "/bin/sleep",
             &["60"],
-            RestartPolicy::Never,
+            RestartPolicy::OnFailure,
             &[],
             None,
         ),
@@ -518,7 +518,7 @@ fn dependent_spawns_only_after_dependency_is_ready() {
             "seat-manager",
             "/bin/sh",
             &["-c", &delayed],
-            RestartPolicy::Never,
+            RestartPolicy::OnFailure,
             &[],
             Some(sock.to_str().unwrap()),
         ),
@@ -526,7 +526,7 @@ fn dependent_spawns_only_after_dependency_is_ready() {
             "compositor",
             "/bin/sleep",
             &["60"],
-            RestartPolicy::Never,
+            RestartPolicy::OnFailure,
             &["seat-manager"],
             None,
         ),
@@ -961,4 +961,47 @@ fn unavailable_seat_device_fails_spawn_cleanly() {
     let _ = std::fs::remove_file(&input);
     daemon.stop();
     sup.shutdown();
+}
+
+/// One-shot provisioning shape: a `restart = "Never"` service
+/// that exits 0 satisfies dependents' `after`; a failed
+/// one-shot keeps them blocked.
+#[test]
+fn completed_one_shot_releases_dependents_failed_one_does_not() {
+    let _guard = lock();
+    for (exec, should_run) in [("/bin/true", true), ("/bin/false", false)] {
+        let mut sup = Supervisor::new(vec![
+            config("provision", exec, &[], RestartPolicy::Never),
+            config_dep(
+                "dependent",
+                "/bin/sleep",
+                &["30"],
+                RestartPolicy::Never,
+                &["provision"],
+                None,
+            ),
+        ]);
+        fast(&mut sup);
+        sup.spawn_all();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            sup.pump();
+            sup.release_waiting();
+            if sup.is_running(1) == should_run && !sup.is_running(0) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dependent running={} expected {should_run} for {exec}",
+                sup.is_running(1)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            sup.is_ready(0),
+            should_run,
+            "provision readiness for {exec}"
+        );
+        sup.shutdown();
+    }
 }

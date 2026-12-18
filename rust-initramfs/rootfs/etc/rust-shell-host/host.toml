@@ -1,0 +1,28 @@
+# rust-shell-host desktop config (initramfs). The token is NOT
+# here: token_file is the per-boot file `provision` writes to
+# /run (0600); the host passes it to the runtime on fds 3/4.
+#
+# width/height are the fallback viewport; with scanout="drm"
+# the hardware mode wins and the runtime is spawned at the
+# mode size (640x480 in QEMU today).
+width = 960
+height = 640
+runtime_socket = "/run/rust-shell-host-runtime.sock"
+input_socket = "/run/rust-shell-host-input.sock"
+tick_ms = 250
+
+scanout = "drm"
+gpu_fd = 3
+# SeatAccess order in the manifest: gpu=3, input0=4, input1=5.
+input_fds = [4, 5]
+
+spawn_runtime = true
+services_socket = "/run/rust-services.sock"
+runtime_bin = "/bin/tok-ui-runtime"
+shell_dir = "/usr/share/tok-ui/shell"
+prelude = "/usr/share/tok-ui/prelude.js"
+agent_socket = "/run/rust-shell-host-agent.sock"
+# Granted root: the initramfs root is the whole filesystem
+# today. Narrow with the provision grants when a home exists.
+roots = ["/"]
+token_file = "/run/shell-host-token"

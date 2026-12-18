@@ -27,6 +27,20 @@ pub struct HostConfig {
     pub drm_card: Option<PathBuf>,
     /// GPU fd number handed down by rust-init SeatAccess(gpu).
     pub gpu_fd: Option<i32>,
+    /// Input fd numbers handed down by rust-init
+    /// SeatAccess(input0), SeatAccess(input1), ... in manifest
+    /// order. Every fd runs through the same evdev translator
+    /// (keyboard/mouse enumeration order does not matter).
+    pub input_fds: Vec<i32>,
+    /// Input device paths to open directly (bring-up alternative
+    /// to input_fds; the seat daemon is the boot path).
+    pub input_paths: Vec<PathBuf>,
+    /// Spawn (and respawn) the tok-ui runtime in serve mode,
+    /// at the scanout's mode size when it has one.
+    pub spawn_runtime: bool,
+    /// Agent-door socket passed to the runtime
+    /// (`--agent-socket`), when set.
+    pub agent_socket: Option<PathBuf>,
 
     // --- legacy one-shot runtime adapter (today's runtime) ---
     pub services_socket: PathBuf,
@@ -56,6 +70,10 @@ impl Default for HostConfig {
             ppm_out: None,
             drm_card: None,
             gpu_fd: None,
+            input_fds: Vec::new(),
+            input_paths: Vec::new(),
+            spawn_runtime: false,
+            agent_socket: None,
             services_socket: PathBuf::from("/run/rust-services.sock"),
             runtime_bin: None,
             shell_dir: None,
@@ -133,6 +151,22 @@ impl HostConfig {
             return Ok(token);
         }
         Err("no token source configured (token_env or token_file)".to_string())
+    }
+
+    /// Validate everything spawning the live runtime needs.
+    pub fn validate_spawn(&self) -> Result<(), String> {
+        self.validate()?;
+        if self.runtime_bin.is_none() {
+            return Err("spawn_runtime needs runtime_bin".to_string());
+        }
+        if self.shell_dir.is_none() {
+            return Err("spawn_runtime needs shell_dir".to_string());
+        }
+        if self.roots.is_empty() {
+            return Err("spawn_runtime needs at least one granted root".to_string());
+        }
+        self.resolve_token()?;
+        Ok(())
     }
 
     /// Validate everything the legacy one-shot adapter needs.

@@ -9,17 +9,22 @@
 //! the capability token + granted roots (host-side config,
 //! token to the runtime on fd 3, never argv, never components).
 //!
-//! Today's runtime is one-shot/scripted (PPM frame files); the
-//! legacy adapter speaks that seam for proof, and the live
-//! framed protocol is the documented runtime-side addition.
-//! See README for both protocols, the on-box checklist, and
-//! honest seams. Sandbox proof is not on-box proof.
+//! The runtime speaks the live framed protocol
+//! (`--live-socket`); the legacy adapter remains for scripted
+//! one-shot proofs. In `serve` mode the host can also spawn
+//! and respawn the runtime itself (`spawn_runtime`), read real
+//! evdev input fds from the seat daemon, and present to DRM
+//! scanout — that is the desktop boot shape. See README.
+//! Sandbox proof is not on-box proof.
 
 pub mod config;
+pub mod evdev;
 pub mod frame;
 pub mod host;
 pub mod protocol;
+pub mod provision;
 pub mod scanout;
+pub mod sha256;
 
 pub use config::HostConfig;
 pub use frame::FrameBuffer;

@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -29,6 +29,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::config::HostConfig;
+use crate::evdev::{decode_event, EvdevTranslator, EVENT_BYTES};
 use crate::frame::FrameBuffer;
 use crate::protocol::{
     read_message, write_message, SeatEvent, MAX_INPUT_LINE_BYTES, PROTOCOL_VERSION,
@@ -213,6 +214,12 @@ impl HostHandle {
 /// Input events arriving before a runtime connects are queued.
 pub fn start_host(config: &HostConfig, scanout: Box<dyn Scanout>) -> Result<HostHandle, String> {
     config.validate()?;
+    if config.spawn_runtime {
+        config.validate_spawn()?;
+    }
+    // The scanout's hardware mode wins over config viewport:
+    // the runtime must render exactly the mode size.
+    let (width, height) = scanout.mode_size().unwrap_or((config.width, config.height));
     let runtime_listener = bind_socket(&config.runtime_socket)?;
     let input_listener = bind_socket(&config.input_socket)?;
     let core: SharedCore = Arc::new(Mutex::new(HostCore::new(scanout)));
@@ -250,13 +257,47 @@ pub fn start_host(config: &HostConfig, scanout: Box<dyn Scanout>) -> Result<Host
     }
     spawn_ticker(Arc::clone(&core), config.tick_ms, Arc::clone(&stop));
 
+    // Real seat input: evdev fds from rust-init SeatAccess
+    // and/or device paths (bring-up). One shared translator so
+    // shift/pointer state is coherent across nodes.
+    if !config.input_fds.is_empty() || !config.input_paths.is_empty() {
+        let translator = Arc::new(Mutex::new(EvdevTranslator::new(width, height)));
+        for fd in &config.input_fds {
+            // SAFETY: config names fds handed down by rust-init
+            // SeatAccess(inputN); taking ownership is the
+            // documented contract (same as gpu_fd).
+            let owned = unsafe { OwnedFd::from_raw_fd(*fd) };
+            spawn_evdev_reader(
+                std::fs::File::from(owned),
+                Arc::clone(&translator),
+                Arc::clone(&core),
+                format!("fd {fd}"),
+            );
+        }
+        for path in &config.input_paths {
+            match std::fs::File::open(path) {
+                Ok(file) => spawn_evdev_reader(
+                    file,
+                    Arc::clone(&translator),
+                    Arc::clone(&core),
+                    path.display().to_string(),
+                ),
+                Err(e) => eprintln!("[shell-host] cannot open input {}: {e}", path.display()),
+            }
+        }
+    }
+
+    if config.spawn_runtime {
+        spawn_runtime_supervisor(config.clone(), width, height, Arc::clone(&stop));
+    }
+
     println!(
         "[shell-host] up: runtime={} input={} tick={}ms viewport={}x{}",
         config.runtime_socket.display(),
         config.input_socket.display(),
         config.tick_ms,
-        config.width,
-        config.height
+        width,
+        height
     );
     Ok(HostHandle {
         core,
@@ -609,6 +650,176 @@ pub fn run_legacy_and_present(
     let mut core = HostCore::new(scanout);
     core.present_frame(outcome.frame.clone())?;
     Ok((outcome, core))
+}
+
+/// Read one evdev node forever, translating records into seat
+/// events on the shared core. EOF/error ends the thread with a
+/// log line (a revoked input on session switch lands here;
+/// re-requesting fds from the seat daemon is a later seam).
+fn spawn_evdev_reader(
+    mut file: std::fs::File,
+    translator: Arc<Mutex<EvdevTranslator>>,
+    core: SharedCore,
+    label: String,
+) {
+    thread::spawn(move || {
+        println!("[shell-host] evdev input reading {label}");
+        let mut pending: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => {
+                    eprintln!("[shell-host] evdev input {label} EOF, reader stopping");
+                    return;
+                }
+                Ok(n) => {
+                    pending.extend_from_slice(&buf[..n]);
+                    while pending.len() >= EVENT_BYTES {
+                        let Some(ev) = decode_event(&pending[..EVENT_BYTES]) else {
+                            break;
+                        };
+                        pending.drain(..EVENT_BYTES);
+                        let events = match translator.lock() {
+                            Ok(mut tr) => tr.translate(ev),
+                            Err(_) => return,
+                        };
+                        if let Ok(mut core) = core.lock() {
+                            for event in &events {
+                                if let Err(e) = core.forward_seat_event(event) {
+                                    eprintln!("[shell-host] seat event rejected: {e}");
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[shell-host] evdev input {label} read failed: {e}");
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// Build the live-runtime argv. Tokens are NOT here (fds 3/4).
+/// All granted roots are passed (live runtime repeats --root).
+pub fn live_runtime_args(config: &HostConfig, width: u32, height: u32) -> Vec<String> {
+    let mut args = vec![
+        "--socket".to_string(),
+        config.services_socket.to_string_lossy().into_owned(),
+        "--token-fd".to_string(),
+        "3".to_string(),
+        "--human-token-fd".to_string(),
+        "4".to_string(),
+        "--shell".to_string(),
+        config
+            .shell_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        "--live-socket".to_string(),
+        config.runtime_socket.to_string_lossy().into_owned(),
+        "--w".to_string(),
+        width.to_string(),
+        "--h".to_string(),
+        height.to_string(),
+    ];
+    for root in &config.roots {
+        args.push("--root".to_string());
+        args.push(root.to_string_lossy().into_owned());
+    }
+    if let Some(prelude) = &config.prelude {
+        args.push("--prelude".to_string());
+        args.push(prelude.to_string_lossy().into_owned());
+    }
+    if let Some(agent_socket) = &config.agent_socket {
+        args.push("--agent-socket".to_string());
+        args.push(agent_socket.to_string_lossy().into_owned());
+    }
+    args
+}
+
+/// Spawn the runtime once. Session token on fd 3, approver
+/// (human) token on fd 4 — same per-boot human token today:
+/// the shell session runs as the human principal, which is
+/// what Settings->Agents authority assumes until A3 manifests.
+fn spawn_runtime_once(
+    config: &HostConfig,
+    width: u32,
+    height: u32,
+) -> Result<std::process::Child, String> {
+    let token = config.resolve_token()?;
+    let runtime_bin = config
+        .runtime_bin
+        .as_ref()
+        .ok_or("spawn_runtime needs runtime_bin")?;
+    let args = live_runtime_args(config, width, height);
+    let (mut session_writer, session_reader) =
+        UnixStream::pair().map_err(|e| format!("cannot create token pipe: {e}"))?;
+    let (mut human_writer, human_reader) =
+        UnixStream::pair().map_err(|e| format!("cannot create token pipe: {e}"))?;
+    let session_fd = OwnedFd::from(session_reader);
+    let human_fd = OwnedFd::from(human_reader);
+    set_cloexec(&session_fd)?;
+    set_cloexec(&human_fd)?;
+    let session_raw = session_fd.as_raw_fd();
+    let human_raw = human_fd.as_raw_fd();
+    let mut command = Command::new(runtime_bin);
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // SAFETY: pre_exec after fork, before exec; dup2 token
+    // pipes onto fds 3/4 (dup2 clears CLOEXEC on targets).
+    unsafe {
+        command.pre_exec(move || {
+            if nix::libc::dup2(session_raw, 3) < 0 || nix::libc::dup2(human_raw, 4) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command
+        .spawn()
+        .map_err(|e| format!("cannot spawn runtime {}: {e}", runtime_bin.display()))?;
+    drop(session_fd);
+    drop(human_fd);
+    for writer in [&mut session_writer, &mut human_writer] {
+        writer
+            .write_all(token.as_bytes())
+            .and_then(|()| writer.write_all(b"\n"))
+            .map_err(|e| format!("cannot write token to runtime fd: {e}"))?;
+    }
+    drop(session_writer);
+    drop(human_writer);
+    println!(
+        "[shell-host] runtime spawned pid {} at {}x{}",
+        child.id(),
+        width,
+        height
+    );
+    Ok(child)
+}
+
+/// Keep the runtime alive: respawn on exit with a short delay.
+/// A desktop that dies to a black screen with no log is the
+/// failure mode this exists to prevent.
+fn spawn_runtime_supervisor(config: HostConfig, width: u32, height: u32, stop: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            match spawn_runtime_once(&config, width, height) {
+                Ok(mut child) => match child.wait() {
+                    Ok(status) => {
+                        eprintln!("[shell-host] runtime exited {status}; respawning in 1s");
+                    }
+                    Err(e) => eprintln!("[shell-host] runtime wait failed: {e}"),
+                },
+                Err(e) => eprintln!("[shell-host] {e}; retrying in 1s"),
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
 }
 
 pub fn hello_message(width: u32, height: u32, focused: Option<&str>) -> Value {

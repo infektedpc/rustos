@@ -1,28 +1,30 @@
-# Example rust-shell-host config. Token is NOT in this file:
-# token_env names an environment variable, token_file a file
-# only the host reads. The host passes it to the runtime on
-# fd 3, never argv, never to components.
+# Example rust-shell-host config (sandbox). The boot config
+# lives in rust-initramfs/rootfs/etc/rust-shell-host/host.toml.
+# Token is NOT in this file: token_env names an environment
+# variable, token_file a file only the host reads. The host
+# passes it to the runtime on fds 3/4, never argv.
 width = 960
 height = 640
-runtime_socket = "/run/rust-shell-host-runtime.sock"
-input_socket = "/run/rust-shell-host-input.sock"
+runtime_socket = "/tmp/rust-shell-host-runtime.sock"
+input_socket = "/tmp/rust-shell-host-input.sock"
 tick_ms = 250
 
 # Sandbox: mock scanout + PPM of each presented frame.
 scanout = "mock"
 ppm_out = "/tmp/rust-shell-host-presented.ppm"
-# On hardware instead:
+# On hardware instead (see rootfs host.toml):
 # scanout = "drm"
 # gpu_fd = 3            # rust-init SeatAccess(gpu), manifest order
-# drm_card = "/dev/dri/card0"   # bring-up alternative
+# input_fds = [4, 5]    # SeatAccess(input0), SeatAccess(input1)
 
-# Legacy one-shot adapter (today's scripted runtime).
-services_socket = "/run/rust-services.sock"
+# Live runtime spawn (desktop boot shape). Without
+# spawn_runtime, serve mode waits for a runtime to connect.
+spawn_runtime = true
+services_socket = "/tmp/rust-services.sock"
 runtime_bin = "/home/erin/workspace/tok-ui/runtime/runtime"
 shell_dir = "/home/erin/workspace/tok-ui/runtime/shell"
 prelude = "/home/erin/workspace/tok-ui/runtime/prelude.js"
-tokui_bin = "/home/erin/workspace/tok-ui/tokui"
-frame_prefix = "/tmp/rust-shell-host-frame"
+agent_socket = "/tmp/rust-shell-host-agent.sock"
 roots = ["/home/erin"]
 token_env = "TOK_UI_TOKEN"
-# token_file = "/run/tok-ui-token"
+# token_file = "/run/shell-host-token"   # per-boot provisioned

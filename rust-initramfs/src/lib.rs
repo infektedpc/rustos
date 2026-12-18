@@ -531,6 +531,18 @@ impl Validation {
 /// `/bin`, with what breaks when each is missing.
 const EXPECTED_BINARIES: &[(&str, &str)] = &[
     ("bin/rust-seat", "the seat-manager service cannot start"),
+    (
+        "bin/rust-services",
+        "the capability gate cannot start (desktop session)",
+    ),
+    (
+        "bin/rust-shell-host",
+        "provision + shell-host cannot start (desktop session)",
+    ),
+    (
+        "bin/tok-ui-runtime",
+        "the desktop shell runtime cannot start",
+    ),
     ("bin/rust-compositor", "the compositor service cannot start"),
     ("bin/rust-shell", "the launcher service cannot start"),
     ("bin/rust-terminal", "the terminal service cannot start"),
@@ -671,6 +683,23 @@ pub fn expected_layout() -> Vec<(&'static str, &'static str, bool)> {
         ("bin/rust-compositor", "Wayland compositor", false),
         ("bin/rust-shell", "Wayland launcher", false),
         ("bin/rust-terminal", "Wayland terminal", false),
+        ("bin/rust-services", "capability gate daemon", false),
+        (
+            "bin/rust-shell-host",
+            "desktop host + provision one-shot",
+            false,
+        ),
+        ("bin/tok-ui-runtime", "tok-ui shell runtime", false),
+        (
+            "etc/rust-shell-host/host.toml",
+            "shell-host desktop config",
+            false,
+        ),
+        (
+            "usr/share/tok-ui/shell/",
+            "shell components (.tui/.js) + demo/ + prelude.js",
+            false,
+        ),
         (
             "etc/rust-init/services.toml",
             "service manifest (else built-in defaults)",
@@ -770,6 +799,9 @@ mod tests {
         fs::write(root.join("bin/busybox"), fake_elf(false)).unwrap();
         for bin in [
             "rust-seat",
+            "rust-services",
+            "rust-shell-host",
+            "tok-ui-runtime",
             "rust-compositor",
             "rust-shell",
             "rust-terminal",

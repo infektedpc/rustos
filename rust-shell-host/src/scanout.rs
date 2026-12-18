@@ -26,6 +26,12 @@ use crate::frame::{copy_rgba_to_xrgb, FrameBuffer};
 pub trait Scanout: Send {
     fn present(&mut self, frame: &FrameBuffer) -> Result<(), String>;
     fn name(&self) -> &'static str;
+    /// Fixed hardware mode, when the scanout has one. The
+    /// runtime viewport must match it exactly (no scaling yet),
+    /// so the host spawns the runtime at this size.
+    fn mode_size(&self) -> Option<(u32, u32)> {
+        None
+    }
     fn shutdown(&mut self) {}
 }
 
@@ -165,7 +171,6 @@ pub struct DrmScanout {
     card: DrmCard,
     modeset: Modeset,
     dumb: DumbBuffer,
-    #[allow(dead_code)]
     fb: framebuffer::Handle,
     pub presented: u64,
 }
@@ -232,11 +237,29 @@ impl Scanout for DrmScanout {
             mapping.as_mut(),
             pitch,
         );
+        drop(mapping);
+        // Writing pixels is not enough on virtio-gpu: without a
+        // dirty-fb notification the host keeps showing the
+        // initial black scanout (proven on Joel's box
+        // 2026-12-18 in rust-compositor, fixed there in 64c7b29;
+        // same present shape here). Full-frame clip.
+        let clip = drm::control::ClipRect::new(
+            0,
+            0,
+            self.modeset.width.min(u16::MAX as u32) as u16,
+            self.modeset.height.min(u16::MAX as u32) as u16,
+        );
+        self.card
+            .dirty_framebuffer(self.fb, &[clip])
+            .map_err(|e| format!("cannot mark framebuffer dirty: {e}"))?;
         self.presented += 1;
         Ok(())
     }
     fn name(&self) -> &'static str {
         "drm+cpu"
+    }
+    fn mode_size(&self) -> Option<(u32, u32)> {
+        Some((self.modeset.width, self.modeset.height))
     }
     fn shutdown(&mut self) {
         let _ = self
