@@ -62,11 +62,14 @@ is not enough on virtio-gpu — the framebuffer must be marked dirty
 (launcher/taskbar/terminal/files components, draggable windows,
 approval cards) wired end to end — provision → `rust-services` →
 `rust-shell-host` → tok-ui runtime — at 960×640 and 640×480,
-including click-Terminal and PTY `echo`. The remaining piece is a
-riscv64-linux build of the tok-ui runtime (Tok lane: tokc
-riscv64-linux target + tok-js interpreter mode; built locally there,
-landing separately). Until that binary is in the rootfs, boot the
-launcher session below.
+including click-Terminal and PTY `echo`. The riscv64-linux build of
+the tok-ui runtime has since landed in the Tok lane (tokc
+riscv64-linux target, tok-js interpreter mode on RISC-V, and
+`tok-ui/runtime/build-riscv.sh` producing a static `tok-ui-runtime`
+binary — all pushed 2026-12-18). What remains is the on-box proof:
+build that binary on Joel's box, pack it into the rootfs, and boot.
+Until that photo exists, the launcher session below is the proven
+path.
 
 ## Running it
 
@@ -78,10 +81,9 @@ machinery:
   2026-12-18. Start here.
 - **Desktop session** — the tok-ui mockup desktop (launcher, taskbar,
   terminal, files, draggable windows) hosted by `rust-shell-host`.
-  Wired and sandbox-proven; the on-box boot is still pending the
-  riscv64-linux tok-ui runtime binary (see *State* above and
-  *Desktop session* below). The guide is written so it can be
-  followed the moment that binary exists.
+  Wired and sandbox-proven; the riscv64-linux tok-ui runtime build
+  has landed, so the guide below can be followed now — the on-box
+  boot itself is the proof still owed (see *State* above).
 
 The shape of every boot is the same: build static riscv64 binaries
 on the host, assemble a rootfs directory, pack it into an initramfs,
@@ -437,12 +439,11 @@ approval cards for agent grant requests — hosted by
 Honest state: this session is **wired and sandbox-proven**
 (assembled rootfs, provision → services → host spawns the real
 runtime → click Terminal → PTY `echo`, at 960×640 and 640×480),
-but it has **not yet booted on Joel's box**. The missing piece is
-a riscv64-linux build of the tok-ui runtime: the Tok lane built
-the tokc riscv64-linux target and a static runtime locally, and
-that stack lands separately. Until you have that binary in hand,
-boot the launcher session above. Everything else in this section
-is ready to follow as written.
+but it has **not yet booted on Joel's box**. The riscv64-linux
+runtime build it was waiting on has landed in the Tok lane
+(pushed 2026-12-18), so this section is ready to follow as
+written — building the runtime on the box and booting it is the
+remaining proof.
 
 #### How the desktop boot works
 
@@ -516,16 +517,24 @@ cp rust-services/target/riscv64gc-unknown-linux-musl/release/rust-services rust-
 sh rust-initramfs/scripts/fetch-busybox.sh --target riscv64 --out /tmp/rustos-rootfs/bin/busybox
 ```
 
-The runtime binary itself comes from the tok-ui checkout. Per the
-Tok lane's handoff, its riscv64 build script is
-`tok-ui/runtime/build-riscv.sh` (that filename is from the
-handoff, not verified from this repo — check the tok-ui checkout
-for the exact name once the stack has landed), producing a static
-riscv64 binary to copy in:
+The runtime binary itself comes from the tok-ui checkout. Pull
+`tok-lang`, `tok-js` and `tok-ui` as sibling checkouts (the build
+script looks for `../../tok-lang` and `../../tok-js` relative to
+`tok-ui/runtime/`; override with `TOK_LANG` / `TOK_JS` if yours
+live elsewhere), then build it. The script uses the RISC-V musl
+cross compiler at `/opt/riscv64-linux-musl-cross/bin/` by default
+(override with `RISCV_CC`), links static, and writes the binary
+as `tok-ui-runtime` in `tok-ui/runtime/`. Run it with `sh` — the
+snapshot push lands scripts without the executable bit:
 
 ```sh
-cp /path/to/tok-ui/runtime/<built-runtime-binary> /tmp/rustos-rootfs/bin/tok-ui-runtime
+cd /path/to/tok-ui/runtime && sh build-riscv.sh
+cp /path/to/tok-ui/runtime/tok-ui-runtime /tmp/rustos-rootfs/bin/tok-ui-runtime
 ```
+
+Success prints `built tok-ui-runtime (… bytes, riscv64-linux
+static)`. tok-js runs interpreter-only in this build (its JIT
+emits x86-64), which is expected, not a fallback.
 
 Do **not** swap the manifest this time — the default
 `services.toml` is the desktop one. The resulting rootfs layout:
