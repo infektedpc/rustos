@@ -576,7 +576,13 @@ should show every binary `[static ELF]`, including
 
 #### Boot and use the desktop
 
-Same QEMU command as the launcher session, word for word. The
+Same QEMU command as the launcher session, except give the guest
+**2 GB** (`-m 2G`): the tok-ui runtime reserves a 512 MiB arena
+plus the tokui library's 64 MiB arena up front (621,293,568 bytes
+total), which a 512M guest refuses — on-box 2026-12-18 that showed
+as `__vm_enough_memory: tok-ui-runtime ... not enough memory` and
+a SIGSEGV respawn loop. Erin chose 2026-12-19 to keep the 512 MiB
+arena and boot with 2G rather than shrink the arena. The
 desktop success lines in the serial log, in order:
 
 ```
