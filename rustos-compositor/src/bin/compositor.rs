@@ -151,6 +151,11 @@ fn refresh_panel(sys: &mut Syscalls, panel: &mut PanelState, uptime_ms: u64) -> 
     panel.last_uptime_ms = uptime_ms;
     let mut buf = [TaskInfo::default(); PANEL_MAX_APPS];
     if let Ok(n) = sys.task_list(&mut buf) {
+        // The kernel caps the count at the buffer length; clamp
+        // anyway — a count past the buffer must never panic the
+        // compositor (a panic here is a restart, then a give-up
+        // after MAX_RESTARTS, and the display is gone).
+        let n = n.min(PANEL_MAX_APPS);
         if n != panel.n_apps || buf[..n] != panel.apps[..panel.n_apps] {
             changed = true;
         }

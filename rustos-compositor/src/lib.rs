@@ -348,10 +348,18 @@ impl<'a> SurfaceView<'a> {
     /// `surface_read` returned) plus the pixel bytes after the
     /// header. Returns `None` when the byte slice is shorter than
     /// the header claims — a short read is a bug, never a partial
-    /// surface.
+    /// surface — and when `pixel_len` disagrees with `w*h*4`:
+    /// the draw indexes pixels by geometry, so a header whose
+    /// length and geometry disagree is malformed, never drawn
+    /// half-way and abandoned mid-surface.
     pub fn from_header_and_bytes(header: &SurfaceHeader, bytes: &'a [u8]) -> Option<Self> {
-        let need = header.pixel_len as usize;
-        let pixels = bytes.get(..need)?;
+        let geometry_len = (header.w as usize)
+            .checked_mul(header.h as usize)?
+            .checked_mul(4)?;
+        if header.pixel_len as usize != geometry_len {
+            return None;
+        }
+        let pixels = bytes.get(..geometry_len)?;
         Some(Self {
             x: header.x,
             y: header.y,
@@ -1087,6 +1095,19 @@ mod tests {
         assert!(SurfaceView::from_header_and_bytes(&header, &[0u8; 15]).is_none());
         let view = SurfaceView::from_header_and_bytes(&header, &[0u8; 16]).unwrap();
         assert_eq!((view.x, view.y, view.w, view.h, view.z), (0, 0, 2, 2, 0));
+    }
+
+    #[test]
+    fn surface_view_rejects_pixel_len_geometry_mismatch() {
+        // pixel_len shorter than w*h*4: enough bytes in the slice,
+        // but the header disagrees with itself — reject, never
+        // draw a partial surface and abandon it mid-row.
+        let mut header = SurfaceHeader::new(1, 0, 0, 2, 2, 0, 4);
+        header.pixel_len = 8;
+        assert!(SurfaceView::from_header_and_bytes(&header, &[0u8; 16]).is_none());
+        // pixel_len longer than w*h*4 is equally malformed.
+        header.pixel_len = 64;
+        assert!(SurfaceView::from_header_and_bytes(&header, &[0u8; 64]).is_none());
     }
 
     #[test]
