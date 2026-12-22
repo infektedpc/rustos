@@ -84,10 +84,12 @@ pub const FIRST_CAPABILITY_FD: RawFd = 3;
 /// asking the seat daemon for the named device over
 /// `seat_socket_path` (SCM_RIGHTS) — the daemon must be up and
 /// serving the device, which is what the `after` + `ready_socket`
-/// ordering is for. The first failure aborts the whole list,
-/// naming the device (and the seat socket for a seat failure) — a
-/// missing device, a down seat daemon, or an unknown seat device
-/// is a spawn failure, never a panic and never PID 1's death.
+/// ordering is for. A `DeviceAccess` failure aborts the whole
+/// list, naming the device — a missing device is a spawn failure,
+/// never a panic and never PID 1's death. A `SeatAccess` failure
+/// (down daemon, unknown/unavailable seat device) instead degrades
+/// to a `/dev/null` placeholder fd, keeping capability fd
+/// numbering stable; the service must degrade, not wedge boot.
 fn open_capability_fds(
     capabilities: &[Capability],
     seat_socket_path: &str,
@@ -104,9 +106,26 @@ fn open_capability_fds(
             Capability::SeatAccess(name) => match request_device_fd(seat_socket_path, name) {
                 Ok(fd) => fds.push(fd),
                 Err(e) => {
-                    return Err(format!(
-                        "cannot get seat device '{name}' from {seat_socket_path}: {e}"
-                    ))
+                    // Degrade, never stall the boot: a missing seat
+                    // device (e.g. no /dev/dri/card0 because the
+                    // kernel's DRM driver is a module the initramfs
+                    // does not carry) must not block the service —
+                    // and everything waiting on it — forever. Pass
+                    // /dev/null as a placeholder so capability fd
+                    // numbering stays stable; the service sees its
+                    // device open fail and falls back (shell-host
+                    // drops to mock scanout).
+                    eprintln!(
+                        "[init] warning: cannot get seat device '{name}' from {seat_socket_path}: {e}; passing /dev/null placeholder, service must degrade"
+                    );
+                    match rustix::fs::open("/dev/null", OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()) {
+                        Ok(fd) => fds.push(fd),
+                        Err(e2) => {
+                            return Err(format!(
+                                "cannot get seat device '{name}' from {seat_socket_path}: {e} (and /dev/null placeholder failed: {e2})"
+                            ))
+                        }
+                    }
                 }
             },
             Capability::Other(_) => {}
@@ -937,5 +956,113 @@ impl Supervisor {
             },
             Err(message) => ResponseMsg::err(message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unique temp path for this test process (same shape as
+    /// tests/supervisor.rs::unique_path).
+    fn unique_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "rust-init-degrade-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn read_all(fd: &OwnedFd) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            let n = rustix::io::read(fd, &mut buf).expect("capability fd is readable");
+            if n == 0 {
+                return out;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    /// The 2026-12-17 boot stall, pinned: seat daemon unreachable
+    /// (socket does not exist) must NOT abort the spawn. The
+    /// service gets a /dev/null placeholder: reads EOF, writes
+    /// succeed, exactly one fd comes back.
+    #[test]
+    fn seat_access_with_no_daemon_degrades_to_dev_null_placeholder() {
+        let sock = unique_path("absent-seat.sock");
+        let caps = vec![Capability::SeatAccess("gpu".to_string())];
+        let fds = open_capability_fds(&caps, sock.to_str().unwrap())
+            .expect("missing seat device degrades, never aborts the spawn");
+        assert_eq!(fds.len(), 1, "placeholder keeps the fd count stable");
+        assert_eq!(
+            read_all(&fds[0]),
+            b"",
+            "placeholder reads as EOF (/dev/null)"
+        );
+        let written = rustix::io::write(&fds[0], b"frame").expect("placeholder is writable");
+        assert_eq!(written, 5);
+    }
+
+    /// Degrade must not shift capability fd numbering: entries
+    /// after a degraded SeatAccess land on the same numbers they
+    /// would have had if the seat had served the device, and
+    /// `Other` still consumes no number.
+    #[test]
+    fn degraded_seat_access_preserves_following_fd_order() {
+        let sock = unique_path("absent-seat.sock");
+        let device = unique_path("device");
+        std::fs::write(&device, "real-device\n").unwrap();
+        let caps = vec![
+            Capability::SeatAccess("gpu".to_string()),
+            Capability::DeviceAccess(device.to_str().unwrap().to_string()),
+            Capability::Other("recorded-only".to_string()),
+            Capability::SeatAccess("input0".to_string()),
+        ];
+        let fds = open_capability_fds(&caps, sock.to_str().unwrap())
+            .expect("both seat entries degrade to placeholders");
+        assert_eq!(fds.len(), 3, "Other takes no fd; placeholders take theirs");
+        assert_eq!(read_all(&fds[0]), b"", "fd slot 0: gpu placeholder");
+        assert_eq!(
+            read_all(&fds[1]),
+            b"real-device\n",
+            "fd slot 1: the real device, unshifted by the degrade before it"
+        );
+        assert_eq!(read_all(&fds[2]), b"", "fd slot 2: input0 placeholder");
+        let _ = std::fs::remove_file(&device);
+    }
+
+    /// The asymmetry is deliberate (merge plan open call 2,
+    /// recommendation: keep): a directly-named DeviceAccess path
+    /// that does not exist is a config error and still hard-fails,
+    /// even when an earlier SeatAccess entry degraded fine. The
+    /// whole list is discarded — no partial fd set reaches spawn.
+    #[test]
+    fn device_access_failure_still_aborts_the_whole_list() {
+        let sock = unique_path("absent-seat.sock");
+        let caps = vec![
+            Capability::SeatAccess("gpu".to_string()),
+            Capability::DeviceAccess("/nonexistent/rust-init-test-device".to_string()),
+        ];
+        let err = open_capability_fds(&caps, sock.to_str().unwrap())
+            .expect_err("missing DeviceAccess path must still fail the spawn");
+        assert!(
+            err.contains("/nonexistent/rust-init-test-device"),
+            "error names the missing device: {err}"
+        );
+    }
+
+    #[test]
+    fn no_fd_capabilities_resolve_to_no_fds() {
+        let sock = unique_path("absent-seat.sock");
+        let fds = open_capability_fds(&[], sock.to_str().unwrap()).unwrap();
+        assert!(fds.is_empty());
+        let caps = vec![Capability::Other("recorded-only".to_string())];
+        let fds = open_capability_fds(&caps, sock.to_str().unwrap()).unwrap();
+        assert!(fds.is_empty(), "Other never takes an fd, degraded or not");
     }
 }

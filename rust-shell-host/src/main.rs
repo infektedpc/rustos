@@ -31,6 +31,27 @@ fn usage() -> ExitCode {
 }
 
 fn make_scanout(config: &HostConfig) -> Result<Box<dyn Scanout>, String> {
+    match make_scanout_inner(config) {
+        Ok(scanout) => Ok(scanout),
+        Err(e) if config.scanout == "drm" => {
+            // No usable DRM device (missing module, placeholder fd
+            // from init, ...): degrade to mock scanout instead of
+            // dying and stalling everything waiting on the host.
+            let ppm = config
+                .ppm_out
+                .clone()
+                .unwrap_or_else(|| std::path::PathBuf::from("/tmp/presented.ppm"));
+            eprintln!(
+                "[shell-host] warning: DRM scanout unavailable ({e}); falling back to mock scanout, frames -> {}",
+                ppm.display()
+            );
+            Ok(Box::new(MockScanout::new(Some(ppm))))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn make_scanout_inner(config: &HostConfig) -> Result<Box<dyn Scanout>, String> {
     match config.scanout.as_str() {
         "mock" => Ok(Box::new(MockScanout::new(config.ppm_out.clone()))),
         "drm" => {
@@ -164,5 +185,126 @@ fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+// local tree in a scratch copy 2026-12-21 (see PLAN.md).
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_shell_host::frame::FrameBuffer;
+
+    fn unique_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "rust-shell-host-degrade-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn drm_config(ppm: PathBuf) -> HostConfig {
+        HostConfig {
+            scanout: "drm".to_string(),
+            ppm_out: Some(ppm),
+            ..HostConfig::default()
+        }
+    }
+
+    fn present_one_frame(scanout: &mut Box<dyn Scanout>) {
+        // 16x16 is FrameBuffer's minimum supported size.
+        let frame = FrameBuffer::new(16, 16, 1, "default", 0, 0, vec![0u8; 16 * 16 * 4]).unwrap();
+        scanout.present(&frame).expect("mock scanout presents");
+    }
+
+    fn assert_mock_ppm_written(ppm: &std::path::Path) {
+        let bytes = std::fs::read(ppm).expect("fallback mock scanout wrote the PPM");
+        assert!(
+            bytes.starts_with(b"P6\n16 16\n255\n"),
+            "PPM header: {bytes:?}"
+        );
+        let _ = std::fs::remove_file(ppm);
+    }
+
+    /// Bogus card path: DRM open fails, host degrades to mock
+    /// instead of dying and stalling everything waiting on it.
+    #[test]
+    fn drm_with_bogus_card_falls_back_to_mock_scanout() {
+        let ppm = unique_path("presented.ppm");
+        let mut config = drm_config(ppm.clone());
+        config.drm_card = Some(PathBuf::from("/nonexistent/rust-shell-host-test-card"));
+        let mut scanout = make_scanout(&config).expect("drm failure degrades to mock");
+        assert_eq!(scanout.name(), "mock");
+        present_one_frame(&mut scanout);
+        assert_mock_ppm_written(&ppm);
+    }
+
+    /// The exact init-placeholder path: rust-init could not get
+    /// the seat GPU and passed /dev/null at the gpu fd. DrmScanout
+    /// must reject it and the wrapper must degrade to mock.
+    #[test]
+    fn drm_with_dev_null_placeholder_fd_falls_back_to_mock_scanout() {
+        let ppm = unique_path("presented.ppm");
+        let null = std::fs::File::open("/dev/null").unwrap();
+        let mut config = drm_config(ppm.clone());
+        config.gpu_fd = Some(std::os::fd::AsRawFd::as_raw_fd(&null));
+        // make_scanout_inner takes ownership of gpu_fd
+        // (OwnedFd::from_raw_fd, the documented init contract), so
+        // the File must not also close it.
+        std::mem::forget(null);
+        let mut scanout = make_scanout(&config).expect("placeholder fd degrades to mock");
+        assert_eq!(scanout.name(), "mock");
+        present_one_frame(&mut scanout);
+        assert_mock_ppm_written(&ppm);
+    }
+
+    /// Pins current wrapper behaviour, flagged in PLAN.md as a
+    /// decision to confirm: scanout=drm with neither gpu_fd nor
+    /// drm_card is a config error, but the wrapper degrades it to
+    /// mock like any other DRM failure. If Joel wants config
+    /// errors to hard-fail, this test flips to expect_err and the
+    /// wrapper learns to distinguish.
+    #[test]
+    fn drm_without_card_or_fd_also_falls_back_to_mock_scanout() {
+        let ppm = unique_path("presented.ppm");
+        let config = drm_config(ppm.clone());
+        let mut scanout = make_scanout(&config).expect("drm config gap degrades to mock");
+        assert_eq!(scanout.name(), "mock");
+        present_one_frame(&mut scanout);
+        assert_mock_ppm_written(&ppm);
+    }
+
+    /// Only "drm" degrades. An unknown scanout name is a config
+    /// error and still propagates — no silent mock.
+    #[test]
+    fn unknown_scanout_still_errors() {
+        let ppm = unique_path("presented.ppm");
+        let config = HostConfig {
+            scanout: "vulkan".to_string(),
+            ppm_out: Some(ppm.clone()),
+            ..HostConfig::default()
+        };
+        let err = make_scanout(&config)
+            .err()
+            .expect("unknown scanout must error");
+        assert!(err.contains("unknown scanout"), "{err}");
+        assert!(!ppm.exists(), "no fallback PPM on a config error");
+    }
+
+    #[test]
+    fn explicit_mock_scanout_still_works() {
+        let ppm = unique_path("presented.ppm");
+        let config = HostConfig {
+            scanout: "mock".to_string(),
+            ppm_out: Some(ppm.clone()),
+            ..HostConfig::default()
+        };
+        let mut scanout = make_scanout(&config).unwrap();
+        assert_eq!(scanout.name(), "mock");
+        present_one_frame(&mut scanout);
+        assert_mock_ppm_written(&ppm);
     }
 }

@@ -856,16 +856,22 @@ fn seat_and_device_capabilities_land_in_manifest_order() {
     sup.shutdown();
 }
 
+/// REPLACES seat_daemon_down_fails_spawn_cleanly. No daemon at
+/// all: the service still spawns, fd 3 is the /dev/null
+/// placeholder (reads EOF), and the healthy neighbour is
+/// unaffected. This is the 2026-12-17 stall regression test.
 #[test]
-fn seat_daemon_down_fails_spawn_cleanly() {
+fn seat_daemon_down_degrades_to_placeholder_and_spawns() {
     let _guard = lock();
     // No daemon at all: the socket path does not exist.
     let sock = unique_path("seat.sock");
+    let out = unique_path("out");
+    let probe = env!("CARGO_BIN_EXE_fd-probe");
     let mut sup = Supervisor::new(vec![
         config_with_caps(
-            "broken",
-            "/bin/true",
-            &[],
+            "degraded",
+            probe,
+            &["3", out.to_str().unwrap()],
             RestartPolicy::Never,
             vec![Capability::SeatAccess("gpu".to_string())],
         ),
@@ -874,62 +880,52 @@ fn seat_daemon_down_fails_spawn_cleanly() {
     sup.set_seat_socket(sock.to_str().unwrap());
     fast(&mut sup);
     sup.spawn_all();
-    // The broken service never started; the supervisor is alive and
-    // the healthy service runs beside it.
-    assert!(!sup.is_running(0), "seat-down spawn must fail");
     assert!(sup.is_running(1), "supervisor must stay alive");
-    // A manual start fails too, naming the socket and the device.
-    let err = sup.start_service("broken").unwrap_err();
-    assert!(
-        err.contains(sock.to_str().unwrap()),
-        "spawn error must name the seat socket: {err}"
-    );
-    assert!(
-        err.contains("gpu"),
-        "spawn error must name the device: {err}"
-    );
-    assert!(!sup.is_running(0));
+    wait_until_dead(&mut sup, 0, Duration::from_secs(5));
+    // The probe ran to completion and fd 3 read as EOF: it got
+    // the /dev/null placeholder, not a spawn failure.
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
+    let _ = std::fs::remove_file(&out);
     sup.shutdown();
 }
 
+/// REPLACES unknown_seat_device_fails_spawn_cleanly. Daemon up,
+/// device name unknown: same degrade — placeholder, spawn proceeds.
 #[test]
-fn unknown_seat_device_fails_spawn_cleanly() {
+fn unknown_seat_device_degrades_to_placeholder_and_spawns() {
     let _guard = lock();
     let sock = unique_path("seat.sock");
     let input = unique_path("input");
     std::fs::write(&input, "x\n").unwrap();
     let mut daemon = spawn_seat(&sock, "/dev/null", std::slice::from_ref(&input));
     wait_for_socket(&sock, Duration::from_secs(5));
+    let out = unique_path("out");
+    let probe = env!("CARGO_BIN_EXE_fd-probe");
     let mut sup = Supervisor::new(vec![config_with_caps(
-        "broken",
-        "/bin/true",
-        &[],
+        "degraded",
+        probe,
+        &["3", out.to_str().unwrap()],
         RestartPolicy::Never,
         vec![Capability::SeatAccess("input9".to_string())],
     )]);
     sup.set_seat_socket(sock.to_str().unwrap());
     fast(&mut sup);
     sup.spawn_all();
-    assert!(
-        !sup.is_running(0),
-        "unknown seat device must fail the spawn"
-    );
-    let err = sup.start_service("broken").unwrap_err();
-    assert!(
-        err.contains("input9"),
-        "spawn error must name the unknown device: {err}"
-    );
+    wait_until_dead(&mut sup, 0, Duration::from_secs(5));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
     let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_file(&out);
     daemon.stop();
     sup.shutdown();
 }
 
+/// REPLACES unavailable_seat_device_fails_spawn_cleanly. Daemon
+/// up, GPU node unopenable so the device is registered
+/// unavailable (the missing-DRM-module boot): placeholder, spawn
+/// proceeds — shell-host then drops to mock scanout on its side.
 #[test]
-fn unavailable_seat_device_fails_spawn_cleanly() {
+fn unavailable_seat_device_degrades_to_placeholder_and_spawns() {
     let _guard = lock();
-    // The daemon runs, but its GPU node could not be opened, so
-    // the GPU is registered unavailable — the daemon still starts
-    // and still serves its input node.
     let sock = unique_path("seat.sock");
     let input = unique_path("input");
     std::fs::write(&input, "x\n").unwrap();
@@ -939,27 +935,71 @@ fn unavailable_seat_device_fails_spawn_cleanly() {
         std::slice::from_ref(&input),
     );
     wait_for_socket(&sock, Duration::from_secs(5));
+    let out = unique_path("out");
+    let probe = env!("CARGO_BIN_EXE_fd-probe");
     let mut sup = Supervisor::new(vec![config_with_caps(
-        "broken",
-        "/bin/true",
-        &[],
+        "degraded",
+        probe,
+        &["3", out.to_str().unwrap()],
         RestartPolicy::Never,
         vec![Capability::SeatAccess("gpu".to_string())],
     )]);
     sup.set_seat_socket(sock.to_str().unwrap());
     fast(&mut sup);
     sup.spawn_all();
-    assert!(
-        !sup.is_running(0),
-        "unavailable seat device must fail the spawn"
-    );
-    let err = sup.start_service("broken").unwrap_err();
-    assert!(
-        err.contains("gpu") && err.contains("unavailable"),
-        "spawn error must name the unavailable device: {err}"
-    );
+    wait_until_dead(&mut sup, 0, Duration::from_secs(5));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "");
     let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_file(&out);
     daemon.stop();
+    sup.shutdown();
+}
+
+/// NEW. End-to-end fd numbering under degrade: a degraded
+/// SeatAccess at fd 3 must not shift the real DeviceAccess fd
+/// after it — the child still finds the device at fd 4.
+#[test]
+fn degraded_seat_access_preserves_child_fd_numbers() {
+    let _guard = lock();
+    // No daemon: SeatAccess(gpu) degrades to the placeholder.
+    let sock = unique_path("seat.sock");
+    let device = unique_path("device");
+    std::fs::write(&device, "real-device\n").unwrap();
+    let out_placeholder = unique_path("out-placeholder");
+    let out_device = unique_path("out-device");
+    let probe = env!("CARGO_BIN_EXE_fd-probe");
+    let mut sup = Supervisor::new(vec![config_with_caps(
+        "probe",
+        probe,
+        &[
+            "3",
+            out_placeholder.to_str().unwrap(),
+            "4",
+            out_device.to_str().unwrap(),
+        ],
+        RestartPolicy::Never,
+        vec![
+            Capability::SeatAccess("gpu".to_string()),
+            Capability::DeviceAccess(device.to_str().unwrap().to_string()),
+        ],
+    )]);
+    sup.set_seat_socket(sock.to_str().unwrap());
+    fast(&mut sup);
+    sup.spawn_all();
+    wait_until_dead(&mut sup, 0, Duration::from_secs(5));
+    assert_eq!(
+        std::fs::read_to_string(&out_placeholder).unwrap(),
+        "",
+        "fd 3: /dev/null placeholder"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&out_device).unwrap(),
+        "real-device\n",
+        "fd 4: real device, unshifted by the degrade at fd 3"
+    );
+    for p in [&device, &out_placeholder, &out_device] {
+        let _ = std::fs::remove_file(p);
+    }
     sup.shutdown();
 }
 
