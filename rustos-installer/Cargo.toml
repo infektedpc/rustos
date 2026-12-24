@@ -3,7 +3,7 @@ name = "rustos-installer"
 version = "0.1.0"
 edition = "2021"
 description = "Package manager and system installer for RustOS: .rpk packages, dependency resolution, installed-package database, and whole-disk install onto rustos-image disk images (std-only)"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustos_installer"

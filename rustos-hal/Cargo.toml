@@ -3,7 +3,7 @@ name = "rustos-hal"
 version = "0.1.0"
 edition = "2021"
 description = "RustOS hardware-abstraction layer: the trait surface the shared kernel logic calls into, so the x86_64 and riscv64 backends stay interchangeable (Phase 0 of the RISC-V port)"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustos_hal"

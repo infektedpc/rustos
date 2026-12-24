@@ -3,7 +3,7 @@ name = "rustos-terminal"
 version = "0.1.0"
 edition = "2021"
 description = "RustOS terminal app (Desktop Phase 3): runs the shell inside a 256x256 client surface for the compositor, with text rendered by rustos-gui."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustos_terminal"

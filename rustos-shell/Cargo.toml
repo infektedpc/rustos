@@ -3,7 +3,7 @@ name = "rustos-shell"
 version = "0.1.0"
 edition = "2021"
 description = "RustOS userspace shell + init: core-only parser (usable no_std), std shell builtins, syscall numbers, host demo binary"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [[bin]]
 name = "rustos-shell"

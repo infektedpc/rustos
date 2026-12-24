@@ -3,7 +3,7 @@ name = "rust-services"
 version = "0.1.0"
 edition = "2021"
 description = "RustOS hardware services layer: capability-gated JSON message protocol (files, processes, system, seat) for the web-component shell, same messages on the box and (later) over the internet."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rust_services"

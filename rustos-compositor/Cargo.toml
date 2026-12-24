@@ -3,7 +3,7 @@ name = "rustos-compositor"
 version = "0.1.0"
 edition = "2021"
 description = "RustOS userspace compositor (Desktop Phase 2): takes over the display, composites kernel-relayed client surfaces plus its own test rectangles onto a staging framebuffer, and blits damage to the screen."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustos_compositor"

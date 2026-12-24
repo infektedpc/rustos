@@ -3,7 +3,7 @@ name = "rustos-build"
 version = "0.1.0"
 edition = "2021"
 description = "RustOS build orchestrator (xtask): discovers sibling RustOS repos, runs cargo test in dependency order, builds kernel+image, prints a summary table (std-only)"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [[bin]]
 name = "rustos-build"

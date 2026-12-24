@@ -3,7 +3,7 @@ name = "rust-shell-host"
 version = "0.1.0"
 edition = "2021"
 description = "RustOS host for the tok-ui web-component shell: frame intake, cursor compositing, scanout, seat-input forwarding, timer ticks."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rust_shell_host"

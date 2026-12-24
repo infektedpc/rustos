@@ -3,7 +3,7 @@ name = "rustos-hello"
 version = "0.1.0"
 edition = "2021"
 description = "First RustOS userspace program: runs in ring 3, prints via syscalls, yields forever, exits cleanly."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustos_hello"

@@ -3,7 +3,7 @@ name = "rust-init"
 version = "0.1.0"
 edition = "2021"
 description = "RustOS Linux PID 1 prototype: minimal capability-passing service supervisor for a Linux kernel (signalfd + epoll, TOML service manifests, restart policies)."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rust_init"

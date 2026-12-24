@@ -3,7 +3,7 @@ name = "rust-terminal"
 version = "0.1.0"
 edition = "2021"
 description = "RustOS terminal client: a Wayland xdg_toplevel window running a shell in a pty, rendered with the launcher's built-in 5x7 bitmap font."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [[bin]]
 name = "rust-terminal"

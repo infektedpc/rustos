@@ -3,7 +3,7 @@ name = "rustos-fs"
 version = "0.1.0"
 edition = "2021"
 description = "rustfs: a simple on-disk filesystem for a Rust OS, plus the rustos-mkfs CLI"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustos_fs"

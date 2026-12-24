@@ -3,7 +3,7 @@ name = "rustos-libc"
 version = "0.1.0"
 edition = "2021"
 description = "no_std userspace runtime (libc) for RustOS: raw syscall layer with a mockable backend, typed wrappers, a heap allocator over a caller-provided region, printf-style formatting, file I/O, and program startup."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustos_libc"

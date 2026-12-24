@@ -3,7 +3,7 @@ name = "rustos-coreutils"
 version = "0.1.0"
 edition = "2021"
 description = "RustOS userspace coreutils: ls, cat, uname, clear over rustos-libc syscalls, for the rustos-sh shell (Batch 14)."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "rustos_coreutils"

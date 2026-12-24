@@ -3,7 +3,7 @@ name = "rust-shell"
 version = "0.1.0"
 edition = "2021"
 description = "RustOS desktop shell/launcher: a minimal Wayland client that opens one xdg_toplevel window on the compositor's socket, lists the supervisor's services, and launches them by keyboard."
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 [[bin]]
 name = "rust-shell"
