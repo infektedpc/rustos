@@ -188,12 +188,22 @@ impl Rect {
 
     /// The overlap of the two rects, or `None` when they do not
     /// overlap. Empty results are `None` too (an empty rect is
-    /// never damage).
+    /// never damage). Edge sums saturate: a rect can carry
+    /// geometry straight from a client surface header (noted
+    /// before the pixel-length validation runs), and a garbage
+    /// header near `u32::MAX` must clip to nothing, never
+    /// overflow-panic the compositor into a restart loop.
     pub fn intersect(self, other: Rect) -> Option<Rect> {
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);
-        let x2 = (self.x + self.w).min(other.x + other.w);
-        let y2 = (self.y + self.h).min(other.y + other.h);
+        let x2 = self
+            .x
+            .saturating_add(self.w)
+            .min(other.x.saturating_add(other.w));
+        let y2 = self
+            .y
+            .saturating_add(self.h)
+            .min(other.y.saturating_add(other.h));
         if x2 <= x || y2 <= y {
             return None;
         }
@@ -211,8 +221,17 @@ impl Rect {
         }
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
-        let x2 = (self.x + self.w).max(other.x + other.w);
-        let y2 = (self.y + self.h).max(other.y + other.h);
+        // Saturating edges, as in `intersect`: garbage geometry
+        // unions to a huge rect that then clamps to the screen,
+        // instead of overflowing.
+        let x2 = self
+            .x
+            .saturating_add(self.w)
+            .max(other.x.saturating_add(other.w));
+        let y2 = self
+            .y
+            .saturating_add(self.h)
+            .max(other.y.saturating_add(other.h));
         Rect::new(x, y, x2 - x, y2 - y)
     }
 
@@ -419,8 +438,13 @@ impl KnownSurface {
     }
 
     /// True when the point (`px`, `py`) lies inside this surface.
+    /// Edge sums saturate (see [`Rect::intersect`]): hit-testing a
+    /// garbage-geometry surface answers, never panics.
     pub const fn contains(&self, px: u32, py: u32) -> bool {
-        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+        px >= self.x
+            && px < self.x.saturating_add(self.w)
+            && py >= self.y
+            && py < self.y.saturating_add(self.h)
     }
 }
 
@@ -503,8 +527,11 @@ impl Compositor {
         }
         let max_x = (SCREEN_WIDTH - POINTER_SIZE) as i32;
         let max_y = (SCREEN_HEIGHT - POINTER_SIZE) as i32;
-        let nx = (self.pointer.0 as i32 + dx).clamp(0, max_x) as u32;
-        let ny = (self.pointer.1 as i32 + dy).clamp(0, max_y) as u32;
+        // Saturating: a frame's accumulated motion is untrusted
+        // input sums — an extreme delta clamps to the edge,
+        // never overflows.
+        let nx = (self.pointer.0 as i32).saturating_add(dx).clamp(0, max_x) as u32;
+        let ny = (self.pointer.1 as i32).saturating_add(dy).clamp(0, max_y) as u32;
         self.pointer = (nx, ny);
         old.union(self.pointer_rect())
     }
@@ -876,6 +903,51 @@ mod tests {
         assert_eq!(d.take(), Some(Rect::new(10, 10, 35, 35)));
         assert!(d.is_clean());
         assert_eq!(d.take(), None);
+    }
+
+    #[test]
+    fn extreme_geometry_clips_instead_of_overflowing() {
+        // A garbage surface header (noted before pixel-length
+        // validation) can carry geometry near u32::MAX. Every
+        // rect operation on it must answer, never overflow-panic
+        // the compositor into init's restart cap.
+        let garbage = Rect::new(u32::MAX - 10, u32::MAX - 10, 100, 100);
+        assert_eq!(garbage.clamp_to_screen(), None);
+        assert_eq!(garbage.intersect(Rect::full_screen()), None);
+        // A huge rect from the origin covers the whole screen.
+        let huge = Rect::new(0, 0, u32::MAX, u32::MAX);
+        assert_eq!(huge.clamp_to_screen(), Some(Rect::full_screen()));
+        assert_eq!(huge.union(Rect::new(10, 10, 5, 5)), huge);
+        // Union with garbage stays exact at the saturated edge.
+        let u = Rect::new(0, 0, 10, 10).union(garbage);
+        assert_eq!(u, Rect::new(0, 0, u32::MAX, u32::MAX));
+        // Damage from garbage adds nothing; real damage survives.
+        let mut d = DamageTracker::new();
+        d.add(garbage);
+        assert!(d.is_clean());
+        d.add(Rect::new(10, 10, 20, 20));
+        d.add(garbage);
+        assert_eq!(d.get(), Some(Rect::new(10, 10, 20, 20)));
+        // Hit-testing garbage geometry answers without panicking,
+        // and the pointer never lands inside it.
+        let mut comp = Compositor::new();
+        let header = SurfaceHeader {
+            id: 1,
+            owner: 7,
+            x: u32::MAX - 10,
+            y: u32::MAX - 10,
+            w: 100,
+            h: 100,
+            z: 0,
+            pixel_len: 40_000,
+        };
+        comp.note_surface(&header);
+        assert_eq!(comp.hit_test(512, 384), None);
+        // Extreme pointer motion clamps to the screen edge.
+        comp.move_pointer(i32::MAX, i32::MIN);
+        assert_eq!(comp.pointer(), (SCREEN_WIDTH - POINTER_SIZE, 0));
+        comp.move_pointer(i32::MIN, i32::MAX);
+        assert_eq!(comp.pointer(), (0, SCREEN_HEIGHT - POINTER_SIZE));
     }
 
     #[test]

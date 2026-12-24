@@ -399,8 +399,11 @@ fn main() -> i32 {
             if ev.kind == INPUT_KIND_MOUSE {
                 match ev.ev_type {
                     EV_REL => match ev.code {
-                        REL_X => dx += ev.value,
-                        REL_Y => dy += ev.value,
+                        // Saturating: the drain is unbounded, and
+                        // accumulated motion must clamp at the
+                        // screen edge, never overflow-panic.
+                        REL_X => dx = dx.saturating_add(ev.value),
+                        REL_Y => dy = dy.saturating_add(ev.value),
                         _ => {}
                     },
                     EV_KEY if ev.code == BTN_LEFT && ev.value == 1 => {
