@@ -186,24 +186,30 @@ impl Rect {
         self.w == 0 || self.h == 0
     }
 
-    /// The overlap of the two rects, or `None` when they do not
-    /// overlap. Empty results are `None` too (an empty rect is
-    /// never damage). Edge sums saturate: a rect can carry
+    /// Right edge (exclusive), saturating: a rect can carry
     /// geometry straight from a client surface header (noted
     /// before the pixel-length validation runs), and a garbage
     /// header near `u32::MAX` must clip to nothing, never
-    /// overflow-panic the compositor into a restart loop.
+    /// overflow-panic the compositor into a restart loop. This
+    /// is the ONE place that guard lives — `intersect`, `union`
+    /// and `KnownSurface::contains` all read edges through here.
+    const fn right(self) -> u32 {
+        self.x.saturating_add(self.w)
+    }
+
+    /// Bottom edge (exclusive), saturating (see [`Rect::right`]).
+    const fn bottom(self) -> u32 {
+        self.y.saturating_add(self.h)
+    }
+
+    /// The overlap of the two rects, or `None` when they do not
+    /// overlap. Empty results are `None` too (an empty rect is
+    /// never damage). Edges saturate (see [`Rect::right`]).
     pub fn intersect(self, other: Rect) -> Option<Rect> {
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);
-        let x2 = self
-            .x
-            .saturating_add(self.w)
-            .min(other.x.saturating_add(other.w));
-        let y2 = self
-            .y
-            .saturating_add(self.h)
-            .min(other.y.saturating_add(other.h));
+        let x2 = self.right().min(other.right());
+        let y2 = self.bottom().min(other.bottom());
         if x2 <= x || y2 <= y {
             return None;
         }
@@ -221,17 +227,11 @@ impl Rect {
         }
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
-        // Saturating edges, as in `intersect`: garbage geometry
+        // Saturating edges (see `right`): garbage geometry
         // unions to a huge rect that then clamps to the screen,
         // instead of overflowing.
-        let x2 = self
-            .x
-            .saturating_add(self.w)
-            .max(other.x.saturating_add(other.w));
-        let y2 = self
-            .y
-            .saturating_add(self.h)
-            .max(other.y.saturating_add(other.h));
+        let x2 = self.right().max(other.right());
+        let y2 = self.bottom().max(other.bottom());
         Rect::new(x, y, x2 - x, y2 - y)
     }
 
@@ -438,13 +438,11 @@ impl KnownSurface {
     }
 
     /// True when the point (`px`, `py`) lies inside this surface.
-    /// Edge sums saturate (see [`Rect::intersect`]): hit-testing a
+    /// Edges saturate (see [`Rect::right`]): hit-testing a
     /// garbage-geometry surface answers, never panics.
     pub const fn contains(&self, px: u32, py: u32) -> bool {
-        px >= self.x
-            && px < self.x.saturating_add(self.w)
-            && py >= self.y
-            && py < self.y.saturating_add(self.h)
+        let rect = self.rect();
+        px >= self.x && px < rect.right() && py >= self.y && py < rect.bottom()
     }
 }
 
