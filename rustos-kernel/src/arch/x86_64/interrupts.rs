@@ -847,7 +847,16 @@ pub fn add_user_task(
 }
 
 /// Pop the oldest queued key event, or `None` when the ring is empty.
+///
+/// Holds [`IrqGuard`] while the ring is locked: the idle loop calls
+/// this with interrupts on, and the keyboard IRQ handler takes the
+/// same lock — an IRQ landing mid-pop would spin in the handler
+/// while the holder sits suspended underneath it (the Batch 8
+/// wedge, the instance the console locks already guard against).
+/// From trap/syscall context (IF already clear) the guard's
+/// save/restore leaves IF clear, so this is safe there too.
 pub fn pop_key_event() -> Option<KeyEvent> {
+    let _irq = IrqGuard::hold();
     KEYBOARD_IRQ.lock().pop_event()
 }
 
@@ -884,11 +893,18 @@ impl Iterator for KeyCharIter {
 /// console stays live. Kernel tasks never count: the worker does
 /// not read stdin, so it must not silence the echo.
 pub fn has_live_user_task() -> bool {
+    // IrqGuard for the same reason as `pop_key_event`: the idle
+    // loop calls this with interrupts on, and the timer IRQ handler
+    // takes the SCHEDULER lock — a tick landing mid-scan would spin
+    // in the handler while idle sits suspended underneath it.
+    let _irq = IrqGuard::hold();
     SCHEDULER.lock().has_live_user_task()
 }
 
-/// Key events dropped because the ring was full.
+/// Key events dropped because the ring was full. Guarded like
+/// [`pop_key_event`]: same lock, same IRQ-handler contender.
 pub fn keyboard_dropped() -> u64 {
+    let _irq = IrqGuard::hold();
     KEYBOARD_IRQ.lock().dropped()
 }
 
@@ -1630,5 +1646,35 @@ mod tests {
         );
         crate::ipc::drop(79);
         set_init_pid(0);
+    }
+
+    #[test]
+    fn idle_loop_lock_helpers_hold_irq_guard_before_locking() {
+        // The idle loop runs with IF=1 and calls these helpers;
+        // the timer/keyboard IRQ handlers take the same locks.
+        // Unguarded, an IRQ landing while idle holds the lock
+        // spins in the handler with idle suspended underneath —
+        // the Batch 8 wedge. Pin the guard-before-lock order in
+        // source (the host IrqGuard is a no-op, so behaviour
+        // cannot be observed here).
+        let src = include_str!("interrupts.rs");
+        for (name, lock) in [
+            ("pop_key_event", "KEYBOARD_IRQ.lock()"),
+            ("has_live_user_task", "SCHEDULER.lock()"),
+            ("keyboard_dropped", "KEYBOARD_IRQ.lock()"),
+        ] {
+            let anchor = format!("pub fn {name}(");
+            let start = src.find(&anchor).unwrap_or_else(|| panic!("{name} not found"));
+            let body = &src[start..];
+            let end = body.find("\n}").expect("fn closes");
+            let body = &body[..end];
+            let guard = body
+                .find("IrqGuard::hold()")
+                .unwrap_or_else(|| panic!("{name} must hold IrqGuard"));
+            let locked = body
+                .find(lock)
+                .unwrap_or_else(|| panic!("{name} must take {lock}"));
+            assert!(guard < locked, "{name}: guard must precede {lock}");
+        }
     }
 }

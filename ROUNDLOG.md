@@ -264,3 +264,35 @@ of 150G, no cleanup needed. NOT boot-proven (no behaviour change
 to prove); prior on-box proofs still owed: arena `-m 2048M` boot,
 initramfs verdict, Bug 2 + per-task SIE emulator/QEMU boots.
 No push (held); local only.
+
+## Idle-loop unguarded locks — 2026-12-29 round (FIXED locally, boot proof owed)
+
+Same Batch 8 wedge class the console locks got `IrqGuard` for,
+found in the helpers the x86 idle loop calls with IF=1:
+`has_live_user_task()` took the `SCHEDULER` lock unguarded (timer
+IRQ handler takes the same lock) and `pop_key_event()` /
+`keyboard_dropped()` took `KEYBOARD_IRQ` unguarded (keyboard IRQ
+handler likewise). An IRQ landing while idle held either lock
+spins in the handler with idle suspended underneath it — silent
+wedge, no fault. Window is tiny per call but idle calls
+`has_live_user_task()` on every wakeup (~100 Hz) forever. The
+module docs already stated the rule for `TIMER_IRQ` (hence the
+lock-free `TOTAL_TICKS`); these three helpers were the missed
+instance. `drain_serial_input` was already guarded.
+
+Fix at the helper, not the call site, so any preemptible caller
+is safe and trap-context callers are unaffected (guard
+save/restore leaves IF/SIE clear): x86 `pop_key_event`,
+`keyboard_dropped`, `has_live_user_task` hold `IrqGuard` before
+locking; riscv `has_live_user_task` mirrors it (today's caller
+`console::drain_rx` is trap-context, SIE clear, guard is a
+no-op there). Pinned by source-order host tests
+`idle_loop_lock_helpers_hold_irq_guard_before_locking` (x86) and
+`has_live_user_task_holds_irq_guard_before_locking` (riscv twin).
+
+Gates: kernel host 252/252 (was 250, +2 pins; tokproof
+fnv1a64:01acb122c8df98cd); `cargo check` clean for
+riscv64gc-unknown-none-elf and x86_64-unknown-none. Scheduler
+untouched (52/52 stands). NOT boot-proven; prior on-box proofs
+still owed: arena `-m 2048M` boot, initramfs verdict, Bug 2 +
+per-task SIE emulator/QEMU boots. No push (held); local only.

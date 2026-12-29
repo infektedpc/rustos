@@ -537,7 +537,15 @@ pub fn add_user_task(
 }
 
 /// True when any non-terminated userspace task exists.
+///
+/// Holds [`IrqGuard`] while the scheduler is locked, mirroring
+/// x86: today's caller (`console::drain_rx`) runs in trap context
+/// with SIE already clear, where the guard's save/restore is a
+/// no-op — but a preemptible caller with SIE on would otherwise
+/// let a timer trap spin on this lock with the holder suspended
+/// underneath the handler (the Batch 8 wedge).
 pub fn has_live_user_task() -> bool {
+    let _irq = IrqGuard::hold();
     scheduler().lock().has_live_user_task()
 }
 #[cfg(test)]
@@ -630,5 +638,24 @@ mod tests {
             ));
         }
         assert_eq!(add_user_task("compositor", 5, &fake_loaded()), TaskId(7));
+    }
+
+    #[test]
+    fn has_live_user_task_holds_irq_guard_before_locking() {
+        // Mirror of the x86 pin: guard-before-lock, so a future
+        // preemptible caller cannot reintroduce the Batch 8 wedge
+        // (timer trap spinning on the scheduler lock with the
+        // holder suspended underneath). Host RiscvCpu masking is
+        // a no-op, so pin the source order.
+        let src = include_str!("interrupts.rs");
+        let start = src
+            .find("pub fn has_live_user_task(")
+            .expect("has_live_user_task not found");
+        let body = &src[start..];
+        let end = body.find("\n}").expect("fn closes");
+        let body = &body[..end];
+        let guard = body.find("IrqGuard::hold()").expect("must hold IrqGuard");
+        let locked = body.find("scheduler().lock()").expect("must lock scheduler");
+        assert!(guard < locked, "guard must precede scheduler lock");
     }
 }
