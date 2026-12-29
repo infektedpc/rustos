@@ -721,3 +721,10 @@ binaries actually in `/tmp/rustos-rootfs/bin/`.
 - The desktop session's on-box boot is pending the riscv64-linux
   tok-ui runtime binary landing from the Tok lane; until then the
   launcher session is the bootable GUI.
+
+## License
+
+GPL-3.0-or-later. See `LICENSE`. Every crate in this tree
+carries `license = "GPL-3.0-or-later"` in its `Cargo.toml`;
+vendored third-party code under `rustos-bootloader/vendor/`
+keeps its own upstream licenses.

@@ -507,6 +507,16 @@ pub fn add_user_task(
             // Phase 9: this task's own page-table root (0 would mean the
             // shared kernel root — only kernel tasks get that).
             task.context.satp_root = loaded.satp_root as u64;
+            // Fresh user task: saved SIE = 0 (2026-12-27), so the
+            // first switch()/enter() to it `ret`s into the entry
+            // stub with interrupts off and no trap can land there
+            // before the stub's `sret` consumes the frame's user
+            // entry PC (a trap in the stub overwrites `sepc` with
+            // the stub PC — round 4's window, now shut at the
+            // switch instead of only inside the stub). The stub's
+            // frame carries SPIE=1, so the first user instruction
+            // still runs with interrupts on.
+            task.context.sie = 0;
             task
         };
         scheduler.add_existing(task);

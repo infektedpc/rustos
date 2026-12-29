@@ -98,8 +98,8 @@ pub const USER_ENTRY_SSTATUS: usize = (1 << 5) | (1 << 18);
 /// This fixes nothing on its own, and both investigators agree on
 /// that: kernel tasks are entered by `switch()`/`ret`, never
 /// `sret`, so nothing restores SIE from this value — the
-/// `csrsi sstatus, 2` in the riscv `switch()`/`enter()` asm is
-/// the real fix. The trap entry also overwrites a frame's
+/// per-task SIE save/restore in the riscv `switch()`/`enter()`
+/// asm (`Context.sie`, 2026-12-27) is the real fix. The trap entry also overwrites a frame's
 /// `sstatus` from the live CSR on every trap, so a virgin frame's
 /// value is never actually read by the return path today. The
 /// pre-fill only makes a virgin kernel frame self-describing, so
@@ -247,6 +247,46 @@ mod tests {
     }
 
     #[test]
+    fn trap_return_clears_sie_before_restoring_the_frame() {
+        // Bug 2 (2026-12-26), pinned on the host: the trap
+        // entry asm cannot execute here, so this test pins the
+        // source, the same way the scheduler pins switch()'s
+        // `csrsi`. The handler can return with SIE set
+        // (switch()/enter() re-enable it, fix round 3); without
+        // a `csrci sstatus, 2` as the first return-path
+        // instruction, a timer interrupt mid-restore re-enters
+        // trap entry against this task's own frame and
+        // overwrites it (sepc = return-path PC, sstatus =
+        // 0x40120 = KERNEL_ENTRY_SSTATUS, nested handler on
+        // the restored user sp), and the outer restore srets
+        // from the wreckage. The clear must sit between the
+        // handler call and the first register restore; sret
+        // re-enables interrupts from the frame's SPIE.
+        let src = include_str!("../../riscv_entry.rs");
+        let call = src
+            .find("\"    call riscv_trap_handler\"")
+            .expect("trap entry calls the handler");
+        let after = &src[call..];
+        let csrci = after
+            .find("\"    csrci sstatus, 2\"")
+            .expect("trap return must clear SIE before restoring");
+        let first_restore = after
+            .find("\"    ld ra, 8(t0)\"")
+            .expect("trap return restores ra");
+        assert!(
+            csrci < first_restore,
+            "csrci sstatus, 2 must precede the register restore"
+        );
+        // And nothing between the call and the clear may touch
+        // the frame: only comment lines may intervene.
+        let between = &after[..csrci];
+        assert!(
+            !between.contains("\"    ld ") && !between.contains("\"    sd "),
+            "no frame access between handler return and the SIE clear"
+        );
+    }
+
+    #[test]
     fn real_frame_register_roles() {
         // hello issues write(1, ...) on riscv: a7 = 1, a0 = 1,
         // a1 = buf, a2 = len; sepc points AT the ecall.
@@ -309,8 +349,9 @@ mod tests {
         // `sret` returns to the kernel, SUM so the kernel may
         // dereference validated user buffers. SIE itself is 0 —
         // an `sret` takes SIE from SPIE. This pins the bits, not
-        // the fix: the real fix is the `csrsi sstatus, 2` in the
-        // riscv `switch()`/`enter()` asm (a virgin kernel frame's
+        // the fix: the real fix is the per-task SIE save/restore
+        // in the riscv `switch()`/`enter()` asm (2026-12-27; a
+        // virgin kernel frame's
         // `sstatus` is overwritten by the trap entry on the first
         // trap, and kernel tasks are entered by `ret`, never
         // `sret` — see the `KERNEL_ENTRY_SSTATUS` doc comment).

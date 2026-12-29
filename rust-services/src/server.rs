@@ -82,6 +82,11 @@ nix::ioctl_write_ptr_bad!(tiocswinsz, nix::libc::TIOCSWINSZ, nix::pty::Winsize);
 struct ProcessEntry {
     pid: u32,
     input: Option<Arc<Mutex<File>>>,
+    /// `process.input {eof:true}` already closed the input:
+    /// distinguishes "stdin was closed on purpose" from
+    /// "started without stdin" in the error a later
+    /// `process.input` gets.
+    input_closed: bool,
     pty_master: Option<OwnedFd>,
 }
 
@@ -939,9 +944,10 @@ const METHODS: &[MethodSpec] = &[
         grants_any_of: &["process:run"],
         params: &[
             param("handle", "integer", true, "Handle from process.run on this connection."),
-            param("data_base64", "string", true, "Bytes to write, base64; cap 256 KiB."),
+            param("data_base64", "string", false, "Bytes to write, base64; cap 256 KiB. Optional only with eof:true."),
+            param("eof", "boolean", false, "Close stdin after writing: pipe-mode child reads EOF. One-way; later input is invalid."),
         ],
-        description: "Write to a process's stdin pipe or PTY master.",
+        description: "Write to a process's stdin pipe or PTY master; eof:true half-closes stdin after the write.",
         handler: Handler::ProcessInput,
     },
     MethodSpec {
@@ -2072,6 +2078,7 @@ fn process_run(
             ProcessEntry {
                 pid,
                 input: spawned.input,
+                input_closed: false,
                 pty_master: spawned.pty_master,
             },
         );
@@ -2311,10 +2318,19 @@ fn handle_param(params: &Value, method: &str) -> Result<u64, SvcError> {
         .ok_or_else(|| SvcError::invalid(format!("{method} needs a \"handle\"")))
 }
 
-/// `process.input {handle, data_base64}` — write to the child's
-/// stdin pipe (started with `stdin:true`) or PTY master. Same
-/// `process:run` grant as starting it: whoever may run a process
-/// may type into it, nobody else.
+/// `process.input {handle, data_base64?, eof?}` — write to the
+/// child's stdin pipe (started with `stdin:true`) or PTY
+/// master. Same `process:run` grant as starting it: whoever
+/// may run a process may type into it, nobody else.
+///
+/// `eof:true` half-closes stdin after the write (data may be
+/// omitted for a bare EOF): the pipe write end is dropped, so
+/// a pipe-mode child reading to EOF finishes instead of
+/// hanging until killed. One-way — a later `process.input`
+/// on the handle is `invalid`, distinct from the
+/// started-without-stdin error. On a PTY, `eof` drops the
+/// input clone only; the master stays open for resize, so
+/// the child sees no hangup (send the Ctrl-D byte for that).
 fn process_input(
     caps: &Capabilities,
     params: &Value,
@@ -2326,12 +2342,22 @@ fn process_input(
         ));
     }
     let handle = handle_param(params, "process.input")?;
-    let encoded = params
-        .get("data_base64")
-        .and_then(Value::as_str)
-        .ok_or_else(|| SvcError::invalid("process.input needs \"data_base64\""))?;
-    let data = base64::decode(encoded)
-        .map_err(|e| SvcError::invalid(format!("data_base64 is not valid base64: {e}")))?;
+    let eof = bool_param(params, "eof")?;
+    let data = match params.get("data_base64") {
+        Some(value) => {
+            let encoded = value.as_str().ok_or_else(|| {
+                SvcError::invalid("process.input \"data_base64\" must be a string")
+            })?;
+            base64::decode(encoded)
+                .map_err(|e| SvcError::invalid(format!("data_base64 is not valid base64: {e}")))?
+        }
+        None if eof => Vec::new(),
+        None => {
+            return Err(SvcError::invalid(
+                "process.input needs \"data_base64\" (or eof:true for a bare EOF)",
+            ))
+        }
+    };
     if data.len() > MAX_PROCESS_INPUT_BYTES {
         return Err(SvcError::too_large(format!(
             "process.input payload exceeds {MAX_PROCESS_INPUT_BYTES} bytes"
@@ -2347,6 +2373,11 @@ fn process_input(
                     "no running process with handle {handle} on this connection"
                 )))
             }
+            Some(entry) if entry.input_closed => {
+                return Err(SvcError::invalid(
+                    "process stdin is already closed (eof was sent); input is one-way",
+                ))
+            }
             Some(entry) => entry.input.clone(),
         }
     };
@@ -2355,21 +2386,38 @@ fn process_input(
             "process was started without stdin; pass stdin:true or pty:true to process.run",
         ));
     };
-    let mut file = input
-        .lock()
-        .map_err(|_| SvcError::internal("process input poisoned"))?;
-    file.write_all(&data)
-        .and_then(|()| file.flush())
-        .map_err(|e| {
-            if e.kind() == io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(nix::libc::EIO) {
-                SvcError::not_found(format!(
-                    "process with handle {handle} is no longer accepting input"
-                ))
-            } else {
-                SvcError::internal(format!("cannot write process input: {e}"))
+    {
+        let mut file = input
+            .lock()
+            .map_err(|_| SvcError::internal("process input poisoned"))?;
+        file.write_all(&data)
+            .and_then(|()| file.flush())
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::BrokenPipe || e.raw_os_error() == Some(nix::libc::EIO)
+                {
+                    SvcError::not_found(format!(
+                        "process with handle {handle} is no longer accepting input"
+                    ))
+                } else {
+                    SvcError::internal(format!("cannot write process input: {e}"))
+                }
+            })?;
+    }
+    if eof {
+        // Drop the table's reference; with this function's
+        // clone gone too, the pipe write end closes and the
+        // child reads EOF. Mark closed first so a racing
+        // input gets the already-closed error, not a write
+        // to a closing pipe.
+        if let Ok(mut map) = processes.lock() {
+            if let Some(entry) = map.get_mut(&handle) {
+                entry.input = None;
+                entry.input_closed = true;
             }
-        })?;
-    Ok(json!({"handle": handle, "bytes_written": data.len()}))
+        }
+        drop(input);
+    }
+    Ok(json!({"handle": handle, "bytes_written": data.len(), "eof": eof}))
 }
 
 /// `process.resize {handle, cols, rows}` — TIOCSWINSZ on the PTY

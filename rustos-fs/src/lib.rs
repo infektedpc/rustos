@@ -617,7 +617,7 @@ mod tests {
         // A 1 MiB image: block 0 superblock, block 1 bitmap,
         // block 2 inode table, block 3+ data (root dir block is
         // the first data block allocated).
-        let mut fs = Filesystem::create(1024 * 1024).unwrap();
+        let fs = Filesystem::create(1024 * 1024).unwrap();
         // open() starts clean; create() dirtied the metadata, so
         // re-open the built image to reset the set.
         let image = fs.into_image();

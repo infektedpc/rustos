@@ -386,11 +386,17 @@ denied, visibly, like everything else.)
     as controlling terminal and stdin/stdout/stderr; merged
     output streams as stream `"pty"`. This is the real-shell
     path: line discipline, job control, Ctrl-C, `stty size`.
-- `process.input {handle, data_base64}` →
-  `{handle, bytes_written}`. Writes to the stdin pipe
+- `process.input {handle, data_base64?, eof?}` →
+  `{handle, bytes_written, eof}`. Writes to the stdin pipe
   (`stdin:true`) or PTY master (`pty:true`); payload cap
-  256 KiB. A dead handle is `not_found`; a process started
-  without stdin is `invalid`. Same `process:run` grant.
+  256 KiB. `eof:true` half-closes stdin after the write
+  (data may be omitted for a bare EOF): a pipe-mode child
+  reading to EOF finishes instead of hanging until killed.
+  One-way — later input is `invalid`. On a PTY, `eof` only
+  drops the input side; the master stays open for resize,
+  so send the Ctrl-D byte for terminal EOF. A dead handle
+  is `not_found`; a process started without stdin is
+  `invalid`. Same `process:run` grant.
 - `process.resize {handle, cols, rows}` →
   `{handle, cols, rows}`. PTY only: `TIOCSWINSZ` on the master
   plus `SIGWINCH` to the child's process group.
@@ -550,7 +556,3 @@ EOF
   manifest entry yet; run it by hand.
 - **No network/power/packages services.** `net:connect:<host>`
   parses; nothing enforces it yet.
-- **No stdin EOF / half-close message.** `process.input` can
-  write but not close stdin; a pipe-mode child that reads to EOF
-  must be killed or exit on its own. (PTY mode has the usual
-  Ctrl-D byte through `process.input`.)

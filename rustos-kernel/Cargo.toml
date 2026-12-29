@@ -21,14 +21,14 @@ test = false
 # trait surface the shared kernel logic calls into. Core-only, so it
 # compiles for every target the kernel does.
 rustos-hal = { path = "../rustos-hal" }
-# The Ethernet/ARP/IPv4/ICMP stack (Phase 7 of the RISC-V port):
-# the riscv64 net driver (`src/arch/riscv64/net.rs`) runs on it,
-# and the host-test twin (`src/arch/riscv64_net`, see
-# `src/arch/mod.rs`) needs it on the host too — so it lives here,
-# not in the riscv64-only section. The x86_64 kernel never calls
-# into it (its `ping` answers -ENOSYS by default). Core-only
-# (`no_std` outside tests), so it compiles for every target.
-rustos-net = { path = "../rustos-net" }
+# The Ethernet/ARP/IPv4/ICMP stack (Phase 7 of the RISC-V port)
+# is NOT here: only the riscv64 net driver
+# (`src/arch/riscv64/net.rs`) and its host-test twin
+# (`riscv64_net`, see `src/arch/mod.rs`) use it, so it lives in
+# the riscv64 section below plus [dev-dependencies] for the
+# host twin. Ungated, it drew a permanent unused-dependency
+# warning on the x86_64-none build, which never calls into it
+# (its `ping` answers -ENOSYS by default).
 # x86_64-only dependencies: the bootloader handoff, the x86_64
 # register/page-table types, and the port-I/O 16550 driver. They are
 # target-gated so `cargo check --target riscv64gc-unknown-none-elf`
@@ -124,8 +124,13 @@ rustos-storage = { path = "../rustos-storage" }
 # driver's guest framebuffer.
 rustos-fb = { path = "../rustos-fb" }
 rustos-tty = { path = "../rustos-tty" }
+# Phase 7: the Ethernet/ARP/IPv4/ICMP stack the riscv64 net
+# driver runs on (see the note in [dependencies]).
+rustos-net = { path = "../rustos-net" }
 
 [dev-dependencies]
+# Host-test twin of the riscv64 net driver (`riscv64_net`).
+rustos-net = { path = "../rustos-net" }
 # Host tests build a real GPT + RUSTFS disk and drive the
 # kernel's own GPT/rustfs parse over it (see src/disk.rs).
 rustos-image = { path = "../rustos-image" }

@@ -68,8 +68,14 @@ struct Client {
 impl Client {
     fn connect(socket: &PathBuf) -> Client {
         let stream = UnixStream::connect(socket).unwrap();
+        // 30s, not 10: under a parallel gate on a contended
+        // box a process.exit / grant.decided event can take
+        // longer than 10s to arrive (observed 2026-12-26:
+        // approval_flow timed out in the full gate, passed
+        // alone in 2.4s). The timeout exists to catch a hung
+        // daemon, not to grade scheduler latency.
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(30)))
             .unwrap();
         let writer = stream.try_clone().unwrap();
         Client {
@@ -591,6 +597,56 @@ fn process_pipe_stdin_input() {
     );
     let (exit, _) = client.wait_event("process.exit");
     assert!(exit["data"]["code"].is_null());
+
+    // eof:true half-closes stdin: cat reads to EOF and exits
+    // 0 on its own — no kill needed (the old NOT-here gap).
+    let reply = client.request("process.run", json!({"argv": ["/bin/cat"], "stdin": true}));
+    let handle = reply["result"]["handle"].as_u64().unwrap();
+    let reply = client.request(
+        "process.input",
+        json!({
+            "handle": handle,
+            "data_base64": rust_services::base64::encode(b"eof me\n"),
+            "eof": true,
+        }),
+    );
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["bytes_written"], 7);
+    assert_eq!(reply["result"]["eof"], true);
+    let (exit, output) = client.wait_event("process.exit");
+    assert_eq!(exit["data"]["code"], 0);
+    assert_eq!(output, b"eof me\n");
+
+    // Bare EOF (no data) on a sleeper: stdin closes, later
+    // input is invalid (already closed, not no-stdin), and
+    // neither data nor eof is invalid too.
+    let reply = client.request(
+        "process.run",
+        json!({"argv": ["/bin/sleep", "60"], "stdin": true}),
+    );
+    let handle = reply["result"]["handle"].as_u64().unwrap();
+    let reply = client.request("process.input", json!({"handle": handle}));
+    assert_eq!(reply["error"]["code"], "invalid");
+    let reply = client.request("process.input", json!({"handle": handle, "eof": true}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["bytes_written"], 0);
+    let reply = client.request(
+        "process.input",
+        json!({"handle": handle, "data_base64": "aGk="}),
+    );
+    assert_eq!(reply["error"]["code"], "invalid");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("already closed"),
+        "{reply}"
+    );
+    assert_eq!(
+        client.request("process.kill", json!({"handle": handle}))["ok"],
+        true
+    );
+    let _ = client.wait_event("process.exit");
 }
 
 #[test]
