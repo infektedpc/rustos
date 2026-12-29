@@ -296,3 +296,49 @@ riscv64gc-unknown-none-elf and x86_64-unknown-none. Scheduler
 untouched (52/52 stands). NOT boot-proven; prior on-box proofs
 still owed: arena `-m 2048M` boot, initramfs verdict, Bug 2 +
 per-task SIE emulator/QEMU boots. No push (held); local only.
+
+## Panic/fatal-fault path could wedge or be scheduled away — 2026-12-29 round (FIXED locally, boot proof owed)
+
+Same wedge family as the idle-loop lock round, in the last
+place it can hide: the report path itself. Two holes, both
+arches:
+
+1. **Blocking console locks in the report.** x86 panic handler
+   and the ring-0 fault reporters (`report_exception`, #GP,
+   #PF) printed through the normal `println!`/`serial_println!`,
+   which block on `WRITER`/`SERIAL1`/`FBCON`. A panic/fault
+   *inside* a print (the `unwrap`/`expect` in `_print`, a fault
+   on the framebuffer write itself) holds one of those locks in
+   the faulting context — the reporter then spins on its own
+   lock forever and no report reaches any console.
+2. **Interrupts left on.** A panic from preemptible code
+   (idle/worker, IF/SIE=1) printed, then `hlt_loop` halted with
+   interrupts still enabled: `hlt`/`wfi` wakes on the next tick
+   and the handler schedules other tasks — the machine keeps
+   running, user tasks included, after its own panic report.
+   (Fatal-exception callers already had IF clear via the
+   interrupt gate; the panic path did not.)
+
+Fix: panic/fatal prints are try-lock-and-drop variants
+(`vga::_print_panic`, `serial::_print_panic`,
+`fbcon::write_fmt_panic`, macros `println_panic!` /
+`serial_println_panic!`; no `IrqGuard`, whose drop would
+re-enable interrupts); both panic handlers disable interrupts
+first and never restore (riscv already bypassed `PRINT_LOCK`
+with the lock-free `Console` + try-lock mirror — kept; other
+harts are not stopped, no IPI halt yet, noted in the handler
+docs); `hlt_loop` disables interrupts before halting on both
+arches as defence in depth for every fatal caller.
+`kill_user_task` deliberately keeps blocking prints: a ring-3
+fault cannot hold a console lock and console holders are
+non-preemptible under `IrqGuard`, so no suspended holder
+exists there.
+
+Gates: kernel host 253/253 (was 252, +1 source-pin test
+`panic_paths_disable_interrupts_and_never_block_on_console_locks`;
+tokproof fnv1a64:46937b1de921e1c1); `cargo check` + `cargo
+build` clean for riscv64gc-unknown-none-elf and
+x86_64-unknown-none (panic handlers only compile there). NOT
+boot-proven; prior on-box proofs still owed: arena `-m 2048M`
+boot, initramfs verdict, Bug 2 + per-task SIE emulator/QEMU
+boots. No push (held); local only.

@@ -123,8 +123,17 @@ pub mod tasks;
 
 /// Halt the CPU forever. Used by the panic handler and by fatal
 /// exception handlers: a fault here has no safe context to resume.
+///
+/// Interrupts are disabled first, unconditionally: a panic from
+/// preemptible code (idle/worker, IF=1) otherwise leaves `hlt`
+/// waking on every timer tick, and the IRQ handler schedules
+/// other tasks — the machine keeps running after its own panic
+/// report, user tasks and all. Fatal-exception callers already
+/// run with IF clear (interrupt gate), so the `cli` is a no-op
+/// for them; it exists for the panic path.
 #[cfg(target_arch = "x86_64")]
 pub fn hlt_loop() -> ! {
+    x86_64::instructions::interrupts::disable();
     loop {
         x86_64::instructions::hlt();
     }
@@ -132,8 +141,14 @@ pub fn hlt_loop() -> ! {
 
 /// Halt the CPU forever, riscv64: `wfi` in a loop (the `wfi`
 /// instruction returns on an interrupt, so one `wfi` is not a halt).
+/// SIE is cleared first, for the same reason as the x86 `cli`
+/// above: a panic from a preemptible kernel task (idle/worker,
+/// SIE=1) must not be scheduled away from, leaving the machine
+/// running after its panic report. (`wfi` still wakes on a
+/// pending enabled interrupt with SIE clear; the loop re-parks.)
 #[cfg(target_arch = "riscv64")]
 pub fn hlt_loop() -> ! {
+    <arch::riscv64::RiscvCpu as rustos_hal::Cpu>::disable_interrupts();
     <arch::riscv64::RiscvCpu as rustos_hal::Cpu>::halt()
 }
 
@@ -173,4 +188,23 @@ macro_rules! serial_print {
 macro_rules! serial_println {
     () => ($crate::serial_print!("\n"));
     ($($arg:tt)*) => ($crate::serial_print!("{}\n", format_args!($($arg)*)));
+}
+
+/// Panic/fatal-fault VGA+framebuffer print, with a newline:
+/// try-lock-and-drop (see `vga::_print_panic`). Only for contexts
+/// that have already disabled interrupts and will halt — the
+/// panic handler and the ring-0 fault reporters. x86_64-only.
+#[cfg(target_arch = "x86_64")]
+#[macro_export]
+macro_rules! println_panic {
+    ($($arg:tt)*) => ($crate::vga::_print_panic(format_args!("{}\n", format_args!($($arg)*))));
+}
+
+/// Panic/fatal-fault serial print, with a newline:
+/// try-lock-and-drop (see `serial::_print_panic`). Same caller
+/// contract as [`println_panic!`]. x86_64-only.
+#[cfg(target_arch = "x86_64")]
+#[macro_export]
+macro_rules! serial_println_panic {
+    ($($arg:tt)*) => ($crate::serial::_print_panic(format_args!("{}\n", format_args!($($arg)*))));
 }

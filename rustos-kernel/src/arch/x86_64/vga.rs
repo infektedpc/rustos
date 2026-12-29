@@ -289,6 +289,26 @@ pub fn _print(args: fmt::Arguments) {
     crate::fbcon::write_fmt(args);
 }
 
+/// Panic/fatal-fault variant of [`_print`]: `try_lock` everywhere,
+/// drop the output when a lock is busy, swallow format errors.
+/// The panic/fault being reported may have happened inside
+/// [`_print`] itself (its `unwrap`, a fault in the framebuffer
+/// mirror) with `WRITER`/`FBCON` held by the faulting context —
+/// re-taking either lock blocks forever and the report is lost,
+/// which is the one line that must never be lost. The caller
+/// must already have interrupts disabled and never re-enable
+/// them; no `IrqGuard` is taken, because its drop would.
+#[doc(hidden)]
+pub fn _print_panic(args: fmt::Arguments) {
+    use core::fmt::Write;
+    if VGA_AVAILABLE.load(Ordering::SeqCst) {
+        if let Some(mut writer) = WRITER.try_lock() {
+            let _ = writer.write_fmt(args);
+        }
+    }
+    crate::fbcon::write_fmt_panic(args);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

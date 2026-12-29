@@ -152,6 +152,23 @@ pub fn write_fmt(args: fmt::Arguments) {
     }
 }
 
+/// Panic/fatal-fault variant of [`write_fmt`]: `try_lock`, drop
+/// the bytes when the lock is busy. The fault being reported may
+/// have happened *inside* a framebuffer write, with this lock
+/// held by the faulting context — a blocking lock here spins
+/// forever and the report never reaches any console. The caller
+/// must already have interrupts disabled (panic/fault context);
+/// no `IrqGuard` is taken, because its drop would re-enable
+/// interrupts on a machine that is halting.
+pub fn write_fmt_panic(args: fmt::Arguments) {
+    if let Some(mut term) = FBCON.try_lock() {
+        if let Some(term) = term.as_mut() {
+            use core::fmt::Write;
+            let _ = term.write_fmt(args);
+        }
+    }
+}
+
 /// Snapshot the console for the serial log: geometry, glyphs drawn,
 /// lit pixels, and a checksum of the pixel buffer. `None` while the
 /// console is uninitialised. The caller must hold

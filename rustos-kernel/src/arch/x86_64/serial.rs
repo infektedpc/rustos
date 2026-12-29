@@ -75,6 +75,23 @@ pub fn _print(args: fmt::Arguments) {
         .expect("printing to serial failed");
 }
 
+/// Panic/fatal-fault variant of [`_print`]: `try_lock`, drop the
+/// output when the port lock is busy, swallow format errors.
+/// The panic/fault being reported may have happened inside
+/// [`_print`] itself (its `expect`) with `SERIAL1` held by the
+/// faulting context — re-taking the lock blocks forever and the
+/// serial log, the authoritative record, never gets the report.
+/// The caller must already have interrupts disabled and never
+/// re-enable them; no `IrqGuard` is taken, because its drop
+/// would.
+#[doc(hidden)]
+pub fn _print_panic(args: fmt::Arguments) {
+    use core::fmt::Write;
+    if let Some(mut port) = SERIAL1.try_lock() {
+        let _ = port.write_fmt(args);
+    }
+}
+
 /// Read one byte from COM1 if one is waiting, without blocking.
 /// Returns `None` when the receive buffer is empty.
 ///

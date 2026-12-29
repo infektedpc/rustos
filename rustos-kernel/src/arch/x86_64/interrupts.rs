@@ -103,7 +103,7 @@
 
 use crate::memory::map_mmio_page;
 use crate::tasks;
-use crate::{gdt, hlt_loop, println, serial_println};
+use crate::{gdt, hlt_loop, println, println_panic, serial_println, serial_println_panic};
 use crate::syscall::SYSCALL_VECTOR;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use lazy_static::lazy_static;
@@ -1156,16 +1156,21 @@ fn report_exception(name: &str, error_code: Option<u64>, stack_frame: &Interrupt
     if is_ring3_selector(stack_frame.code_segment) {
         kill_user_task(name, stack_frame, None, error_code);
     }
-    println!("EXCEPTION: {}", name);
+    // Ring-0 fault: panic prints (try-lock-and-drop). The fault
+    // may have happened inside a console print with a console
+    // lock held by the faulting context; a blocking print here
+    // spins on that lock and the report never lands. IF is
+    // already clear (interrupt gate) and hlt_loop keeps it so.
+    println_panic!("EXCEPTION: {}", name);
     if let Some(code) = error_code {
-        println!("Error Code: {:#x}", code);
+        println_panic!("Error Code: {:#x}", code);
     }
-    println!("{:#?}", stack_frame);
-    serial_println!("EXCEPTION: {}", name);
+    println_panic!("{:#?}", stack_frame);
+    serial_println_panic!("EXCEPTION: {}", name);
     if let Some(code) = error_code {
-        serial_println!("Error Code: {:#x}", code);
+        serial_println_panic!("Error Code: {:#x}", code);
     }
-    serial_println!("{:#?}", stack_frame);
+    serial_println_panic!("{:#?}", stack_frame);
     hlt_loop();
 }
 
@@ -1233,22 +1238,24 @@ pub(crate) extern "x86-interrupt" fn general_protection_fault_handler(
     // bits 15:3 (bit 0 = external event, bit 1 = IDT vs GDT/LDT), so
     // print it decoded: the next boot log names the bad gate directly
     // (2026-11-21: 0xfffa = selector index 0x1fff).
-    println!("EXCEPTION: GENERAL PROTECTION FAULT");
-    println!(
+    // Panic prints, as in report_exception: a ring-0 #GP inside
+    // a console print must not deadlock on its own console lock.
+    println_panic!("EXCEPTION: GENERAL PROTECTION FAULT");
+    println_panic!(
         "Error Code: {:#x} (segment selector index {:#x}, {})",
         error_code,
         error_code >> 3,
         if error_code & 1 == 1 { "external" } else { "internal" }
     );
-    println!("{:#?}", stack_frame);
-    serial_println!("EXCEPTION: GENERAL PROTECTION FAULT");
-    serial_println!(
+    println_panic!("{:#?}", stack_frame);
+    serial_println_panic!("EXCEPTION: GENERAL PROTECTION FAULT");
+    serial_println_panic!(
         "Error Code: {:#x} (segment selector index {:#x}, {})",
         error_code,
         error_code >> 3,
         if error_code & 1 == 1 { "external" } else { "internal" }
     );
-    serial_println!("{:#?}", stack_frame);
+    serial_println_panic!("{:#?}", stack_frame);
     hlt_loop();
 }
 
@@ -1281,14 +1288,17 @@ pub(crate) extern "x86-interrupt" fn page_fault_handler(
     // Mirror to serial as well as VGA: if the fault was on the VGA
     // buffer itself (or VGA is unavailable), the VGA prints are
     // no-ops and the serial log is the only record of the fault.
-    println!("EXCEPTION: PAGE FAULT");
-    println!("Accessed Address: {:?}", Cr2::read());
-    println!("Error Code: {:?}", error_code);
-    println!("{:#?}", stack_frame);
-    serial_println!("EXCEPTION: PAGE FAULT");
-    serial_println!("Accessed Address: {:?}", Cr2::read());
-    serial_println!("Error Code: {:?}", error_code);
-    serial_println!("{:#?}", stack_frame);
+    // Panic prints, as in report_exception — doubly so here:
+    // the fault may be *on* the framebuffer/VGA write itself,
+    // with those locks held by the faulting context.
+    println_panic!("EXCEPTION: PAGE FAULT");
+    println_panic!("Accessed Address: {:?}", Cr2::read());
+    println_panic!("Error Code: {:?}", error_code);
+    println_panic!("{:#?}", stack_frame);
+    serial_println_panic!("EXCEPTION: PAGE FAULT");
+    serial_println_panic!("Accessed Address: {:?}", Cr2::read());
+    serial_println_panic!("Error Code: {:?}", error_code);
+    serial_println_panic!("{:#?}", stack_frame);
     hlt_loop();
 }
 
@@ -1675,6 +1685,87 @@ mod tests {
                 .find(lock)
                 .unwrap_or_else(|| panic!("{name} must take {lock}"));
             assert!(guard < locked, "{name}: guard must precede {lock}");
+        }
+    }
+
+    #[test]
+    fn panic_paths_disable_interrupts_and_never_block_on_console_locks() {
+        // A panic/fatal ring-0 fault from preemptible code
+        // (IF=1) or from inside a console print (console lock
+        // held by the faulting context) must still report and
+        // halt: interrupts off first (never scheduled away
+        // mid-report, machine not left running after its panic)
+        // and try-lock-and-drop prints (never spin on its own
+        // lock). Host cannot observe either, so pin the source.
+        fn body<'a>(src: &'a str, anchor: &str) -> &'a str {
+            let start = src
+                .find(anchor)
+                .unwrap_or_else(|| panic!("{anchor} not found"));
+            let rest = &src[start..];
+            let end = rest.find("\n}").expect("fn closes");
+            &rest[..end]
+        }
+        // Panic print variants try-lock and never block.
+        for (src, anchor) in [
+            (include_str!("vga.rs"), "pub fn _print_panic("),
+            (include_str!("serial.rs"), "pub fn _print_panic("),
+            (include_str!("fbcon.rs"), "pub fn write_fmt_panic("),
+        ] {
+            let b = body(src, anchor);
+            assert!(b.contains(".try_lock()"), "{anchor} must try_lock");
+            assert!(
+                !b.contains(".lock()"),
+                "{anchor} must not take a blocking lock"
+            );
+            assert!(
+                !b.contains("IrqGuard"),
+                "{anchor} must not restore interrupts on drop"
+            );
+        }
+        // hlt_loop disables interrupts before halting (both
+        // arches live in lib.rs).
+        let lib = include_str!("../../lib.rs");
+        let x86_hlt = body(lib, "pub fn hlt_loop() -> ! {\n    x86_64");
+        assert!(x86_hlt.contains("interrupts::disable()"));
+        assert!(
+            lib.contains("disable_interrupts();\n    <arch::riscv64::RiscvCpu"),
+            "riscv hlt_loop must clear SIE before halt"
+        );
+        // Both panic handlers disable interrupts before printing,
+        // and the x86 one uses only the panic prints.
+        let main = include_str!("../../main.rs");
+        let x86_panic = body(main, "fn panic(info: &PanicInfo) -> ! {\n    x86_64");
+        let disable = x86_panic
+            .find("interrupts::disable()")
+            .expect("x86 panic must disable interrupts");
+        let print = x86_panic
+            .find("println_panic!")
+            .expect("x86 panic must use panic prints");
+        assert!(disable < print, "disable must precede the report");
+        assert!(
+            !x86_panic.contains("\n    println!(")
+                && !x86_panic.contains("\n    serial_println!("),
+            "x86 panic must not use blocking prints"
+        );
+        assert!(
+            main.contains("RiscvCpu::disable_interrupts();"),
+            "riscv panic must clear SIE before reporting"
+        );
+        // Ring-0 fault reporters use panic prints, not blocking
+        // ones (kill_user_task keeps blocking prints: a ring-3
+        // fault cannot hold a console lock, and console holders
+        // are non-preemptible under IrqGuard).
+        let src = include_str!("interrupts.rs");
+        for anchor in [
+            "fn report_exception(",
+            "pub(crate) extern \"x86-interrupt\" fn general_protection_fault_handler(",
+            "pub(crate) extern \"x86-interrupt\" fn page_fault_handler(",
+        ] {
+            let b = body(src, anchor);
+            assert!(
+                b.contains("println_panic!") && b.contains("serial_println_panic!"),
+                "{anchor} must report via panic prints"
+            );
         }
     }
 }

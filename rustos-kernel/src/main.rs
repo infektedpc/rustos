@@ -468,11 +468,20 @@ fn log_fb_stats(tag: &str) {
 /// The VGA print is a no-op while the text buffer is unmapped (see
 /// `vga::VGA_AVAILABLE`), so a panic before VGA is mapped still
 /// reaches the serial log instead of faulting again.
+///
+/// Interrupts are disabled first and never re-enabled: a panic
+/// from preemptible code (idle/worker, IF=1) must not be
+/// scheduled away from mid-report. The prints are the
+/// try-lock-and-drop panic variants: the panic may have happened
+/// inside a normal print with a console lock held by this very
+/// context, and re-taking it would spin forever with no report
+/// on any console.
 #[cfg(target_arch = "x86_64")]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    println!("{}", info);
-    serial_println!("{}", info);
+    x86_64::instructions::interrupts::disable();
+    rustos_kernel::println_panic!("{}", info);
+    rustos_kernel::serial_println_panic!("{}", info);
     hlt_loop();
 }
 
@@ -481,10 +490,22 @@ fn panic(info: &PanicInfo) -> ! {
 /// The console write never fails (a byte either goes out over UART
 /// MMIO or is dropped), so a panic before the DTB parse
 /// still reaches the serial log instead of faulting again.
+///
+/// SIE is cleared first and never restored: a panic from a
+/// preemptible kernel task (idle/worker, SIE=1) must not be
+/// scheduled away from mid-report, leaving the machine running
+/// after its panic. The write itself bypasses `PRINT_LOCK`
+/// (lock-free `Console`, try-lock mirror), so a panic inside a
+/// print on this hart cannot deadlock on its own lock; another
+/// hart mid-print may interleave bytes, which beats losing the
+/// report. Other harts are not stopped — there is no IPI halt
+/// yet — so this parks the panicking hart only.
 #[cfg(target_arch = "riscv64")]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     use core::fmt::Write;
+    use rustos_kernel::rustos_hal::Cpu;
+    rustos_kernel::arch::riscv64::RiscvCpu::disable_interrupts();
     let _ = writeln!(
         rustos_kernel::arch::riscv64::console::Console,
         "{}",
