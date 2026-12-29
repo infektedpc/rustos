@@ -139,7 +139,7 @@ mod tests {
     use super::*;
     fn alloc(total: usize) -> (Vec<u8>, BitmapFrameAllocator<'static>) {
         // Leak the bitmap so the allocator can own it for the test.
-        let bitmap: &'static mut [u8] = Box::leak(vec![0u8; (total + 7) / 8].into_boxed_slice());
+        let bitmap: &'static mut [u8] = Box::leak(vec![0u8; total.div_ceil(8)].into_boxed_slice());
         let a = BitmapFrameAllocator::new(bitmap, PhysAddr::new(0x1000), total);
         (Vec::new(), a)
     }
@@ -150,10 +150,10 @@ mod tests {
         let f = a.alloc_frame().unwrap();
         assert_eq!(f, PhysAddr::new(0x1000));
         assert_eq!(a.free_frame_count(), 7);
-        assert_eq!(a.is_allocated(f).unwrap(), true);
+        assert!(a.is_allocated(f).unwrap());
         a.free_frame(f).unwrap();
         assert_eq!(a.free_frame_count(), 8);
-        assert_eq!(a.is_allocated(f).unwrap(), false);
+        assert!(!a.is_allocated(f).unwrap());
     }
     #[test]
     fn double_free_is_detected() {

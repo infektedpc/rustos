@@ -1488,7 +1488,7 @@ mod tests {
     fn bring_up_rejects_wrong_device() {
         // A sim that answers as a block device: the probe fails
         // before any feature negotiation.
-        struct WrongDevice(SimVirtioNet);
+        struct WrongDevice;
         impl Mmio for WrongDevice {
             fn read_u32(&mut self, offset: u32) -> u32 {
                 match offset {
@@ -1501,7 +1501,7 @@ mod tests {
             fn write_u32(&mut self, _offset: u32, _value: u32) {}
         }
         assert_eq!(
-            VirtioNetDevice::new(WrongDevice(SimVirtioNet::new())).map(|_| ()),
+            VirtioNetDevice::new(WrongDevice).map(|_| ()),
             Err(VirtioError::WrongDevice(2))
         );
     }

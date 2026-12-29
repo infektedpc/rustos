@@ -529,7 +529,7 @@ mod tests {
     #[test]
     fn has_live_user_task_tracks_userspace_lifetime() {
         // No tasks at all: nobody owns the keyboard.
-        let mut sched = Scheduler::new();
+        let sched = Scheduler::new();
         assert!(!sched.has_live_user_task());
         // Kernel tasks only (idle + worker): the idle loop keeps
         // echoing — the worker never reads stdin.

@@ -1813,6 +1813,11 @@ mod tests {
             if self.compositor_pid != self.pid {
                 return Err(ERR_PERM);
             }
+            debug_assert_eq!(
+                self.fb.len(),
+                self.fb_width as usize * self.fb_height as usize,
+                "fake framebuffer geometry must match its buffer"
+            );
             crate::arch::riscv64_gpu::copy_rect_into(
                 &mut self.fb,
                 self.fb_width as usize,

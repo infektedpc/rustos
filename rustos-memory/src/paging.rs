@@ -54,8 +54,20 @@ impl PageTableEntry {
     }
 }
 
-/// One 4 KiB page table: 512 entries.
+/// One 4 KiB page table: 512 entries. `align(4096)` is
+/// load-bearing, not cosmetic: a table's address is stored in a
+/// PTE, whose address field masks off the low 12 bits
+/// ([`PTE_ADDR_MASK`]), and the walker dereferences that masked
+/// address. A merely 8-aligned boxed table therefore walks up
+/// to 4095 bytes away from the real table — nondeterministic
+/// `AlreadyMapped` / silent corruption depending on where the
+/// allocator landed it (host gate, 2026-12-26:
+/// `multiple_pages_and_tables` failed in parallel, passed
+/// alone). x86_64 also requires 4 KiB-aligned tables in
+/// hardware. The sv39 side already aligns its tables; this is
+/// the same discipline on the x86 side.
 #[derive(Clone, Debug)]
+#[repr(align(4096))]
 pub struct PageTable {
     pub entries: [PageTableEntry; ENTRY_COUNT],
 }
@@ -94,8 +106,7 @@ impl Mapper {
         }
         let indices = virt.page_table_indices();
         let mut table = self.root;
-        for level in 0..3 {
-            let idx = indices[level];
+        for &idx in &indices[..3] {
             let entry = unsafe { &mut (*table).entries[idx] };
             if !entry.is_present() {
                 let new_table = Box::leak(PageTable::boxed());
@@ -114,8 +125,8 @@ impl Mapper {
     pub fn translate(&self, virt: VirtAddr) -> Option<PhysAddr> {
         let indices = virt.page_table_indices();
         let mut table = self.root;
-        for level in 0..3 {
-            let entry = unsafe { (*table).entries[indices[level]] };
+        for &idx in &indices[..3] {
+            let entry = unsafe { (*table).entries[idx] };
             if !entry.is_present() { return None; }
             table = Self::table_at(entry.addr());
         }
@@ -129,8 +140,8 @@ impl Mapper {
         if !virt.is_page_aligned() { return Err(MapError::InvalidAddress); }
         let indices = virt.page_table_indices();
         let mut table = self.root;
-        for level in 0..3 {
-            let entry = unsafe { (*table).entries[indices[level]] };
+        for &idx in &indices[..3] {
+            let entry = unsafe { (*table).entries[idx] };
             if !entry.is_present() { return Err(MapError::NotMapped); }
             table = Self::table_at(entry.addr());
         }
@@ -148,7 +159,7 @@ impl Default for Mapper {
 
 // Mapper holds a raw pointer to a leaked table; it is not Send/Sync by
 // default in a kernel that owns it from one CPU. Keep it non-Send here.
-pub fn _assert_page_size() { assert!(PAGE_SIZE == 4096); }
+const _: () = assert!(PAGE_SIZE == 4096);
 
 #[cfg(test)]
 mod tests {
@@ -183,6 +194,16 @@ mod tests {
         let mut m = Mapper::new();
         assert_eq!(m.map(VirtAddr::new(0x1001), PhysAddr::new(0x2000), PTE_WRITABLE), Err(MapError::InvalidAddress));
         assert_eq!(m.map(VirtAddr::new(0x1000), PhysAddr::new(0x2001), PTE_WRITABLE), Err(MapError::InvalidAddress));
+    }
+    #[test]
+    fn page_table_is_page_aligned() {
+        // The PTE address field masks the low 12 bits, so a
+        // table that is not 4 KiB-aligned is walked at the
+        // wrong address (see the `PageTable` doc comment).
+        assert_eq!(core::mem::align_of::<PageTable>(), 4096);
+        assert_eq!(core::mem::size_of::<PageTable>(), 4096);
+        let table = PageTable::boxed();
+        assert_eq!(&*table as *const PageTable as usize % 4096, 0);
     }
     #[test]
     fn multiple_pages_and_tables() {

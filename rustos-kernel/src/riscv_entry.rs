@@ -84,13 +84,40 @@
 //!    On return, `sscratch` may point at a *different* task's
 //!    frame (this task was suspended and another ran) — so step 8
 //!    re-reads it.
-//! 8. `csrr t0, sscratch`: the frame pointer (this task's, again),
-//!    restore all registers except `t0`, restore `sepc`/`sstatus`
-//!    from the frame, restore `t0` last, `sret`. `stval` is not
-//!    restored (informational only). For a U-mode task the
-//!    restored `sp` is the user stack pointer — the kernel stack
-//!    switch in step 5 is undone by the restore, not by a second
-//!    switch.
+//! 8. Clear `sstatus.SIE` FIRST, then `csrr t0, sscratch`: the
+//!    frame pointer (this task's, again), restore all registers
+//!    except `t0`, restore `sepc`/`sstatus` from the frame,
+//!    restore `t0` last, `sret`. `stval` is not restored
+//!    (informational only). For a U-mode task the restored `sp`
+//!    is the user stack pointer — the kernel stack switch in
+//!    step 5 is undone by the restore, not by a second switch.
+//!    The SIE clear is load-bearing (2026-12-26, Bug 2): the
+//!    handler does NOT reliably return with SIE clear in
+//!    general — round 3's `switch()`/`enter()` re-enabled it
+//!    unconditionally (`csrsi sstatus, 2`), so any task that
+//!    blocked or was preempted inside the handler resumed here
+//!    with interrupts ON. (Since 2026-12-27 SIE is per-task
+//!    saved state and handler-suspended tasks resume with it
+//!    clear; this clear stays as defence-in-depth so the
+//!    restore is safe regardless of handler/switch state.) An
+//!    interrupt landing mid-restore re-enters trap entry with
+//!    `sscratch` still naming THIS task's frame and overwrites
+//!    it: partially-restored registers, `sepc` = a return-path
+//!    PC, `sstatus` = SPP|S|SPIE|SUM (`0x40120` — the exact
+//!    Bug 2 fault address, `KERNEL_ENTRY_SSTATUS`), and for a
+//!    user task the nested handler runs on the already-restored
+//!    USER `sp` (SPP reads S, so step 5 does not switch stacks).
+//!    The outer restore then resumes from the overwritten frame
+//!    and `sret`s with a corrupted `sepc`/`sstatus`/register
+//!    set — timing-dependent, frame shape varying per boot,
+//!    matching Bug 2's signature. This is the same window
+//!    round 4 closed in `riscv_user_entry`; the trap return
+//!    path was the asymmetric remainder. Clearing SIE here is
+//!    safe: the frame's `sstatus` (restored below) carries
+//!    SPIE, and `sret` takes SIE from SPIE atomically, so the
+//!    resumed context still gets interrupts exactly as the
+//!    frame says. A pending interrupt simply fires on the
+//!    first resumed instruction, with a valid frame.
 //!
 //! What `riscv_user_entry` does (Phase 3): the first `switch()` to
 //! a user task `ret`s here (the stub's address is the task's `ra`,
@@ -314,6 +341,12 @@ global_asm!(
     "    csrw sscratch, t0",
     "    mv a0, t0",
     "    call riscv_trap_handler",
+    // Interrupts OFF across the whole restore (Bug 2,
+    // 2026-12-26): the handler can return with SIE set
+    // (switch()/enter() re-enable it), and a nested trap here
+    // would overwrite this task's frame mid-restore — see
+    // step 8 in the module docs. sret re-enables via SPIE.
+    "    csrci sstatus, 2",
     // Return: re-read the frame pointer from sscratch — the switch
     // re-established it if this task was suspended.
     "    csrr t0, sscratch",

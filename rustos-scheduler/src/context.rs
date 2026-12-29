@@ -51,6 +51,16 @@
 //! # Safety
 //!
 //! * Call with interrupts disabled, from kernel context, on x86_64.
+//!   IF is deliberately NOT saved/restored by x86 `switch()`/`enter()`
+//!   (unlike riscv SIE, 2026-12-27): every x86 switch originates in an
+//!   interrupt gate (IF already clear), a resumed task returns into
+//!   that handler and its `iretq` restores IF from the trap frame, a
+//!   fresh ring-3 task's `iretq` frame carries IF=1, and the one fresh
+//!   kernel task (`worker_entry`) `sti`s first thing. An unconditional
+//!   `sti` in the switch would resume handler-suspended tasks with
+//!   IF=1 — nested IRQ on the handler stack, scheduler-lock spin —
+//!   the x86 mirror of riscv round 3's bug. Pinned by host test
+//!   `x86_switch_and_enter_never_touch_if_in_asm`.
 //! * `from` and `to` must point at valid, distinct `Context`s.
 //! * `to.rsp` must point at a stack laid out by
 //!   [`prepare_initial_stack`] (first run) or saved by a previous
@@ -138,6 +148,22 @@ pub struct Context {
     /// a kernel task's 0 means "the kernel root, which maps
     /// everything the kernel needs and no user pages at all".
     pub satp_root: u64,
+    /// The task's saved `sstatus.SIE` (1 = supervisor interrupts
+    /// enabled while it runs, 0 = disabled), captured by
+    /// `switch()` from the outgoing task and restored into the
+    /// incoming task before `ret` (2026-12-27 — see the `switch()`
+    /// doc comment). SIE is per-task state, like the callee-saved
+    /// registers: a task suspended inside the trap handler (timer
+    /// preemption, yield, IPC block — every switch path originates
+    /// there) must resume with SIE=0, or a nested tick overwrites
+    /// its trap frame and can spin on the scheduler lock the
+    /// resumed handler is about to take; a fresh kernel task must
+    /// start with SIE=1, or nothing ever preempts it (fix round
+    /// 3). `Context::new`/`Default` therefore start at 1; the
+    /// kernel clears it for a fresh user task, whose entry stub
+    /// `sret`s with SPIE=1 and must not take a trap before that
+    /// `sret` (the frame still holds the user entry PC).
+    pub sie: u64,
 }
 
 /// Byte offset of `trap_frame` in the riscv [`Context`]: `sp`@0,
@@ -173,6 +199,17 @@ pub const RISCV_TRAP_FRAME_HART_ID_OFFSET: usize = 288;
 #[cfg(any(test, target_arch = "riscv64"))]
 pub const RISCV_SATP_ROOT_OFFSET: usize = 15 * 8;
 
+/// Byte offset of `sie` in the riscv [`Context`]: the slot after
+/// `satp_root` (offset 128). The riscv `switch()` asm stores the
+/// outgoing task's SIE there and loads the incoming task's;
+/// `enter()` only loads. Pinned by a host test on the constant's
+/// value and a compile-time assertion on riscv64, the same way
+/// `trap_frame` is — a field reorder that moves it must fail
+/// loudly, not silently resume tasks with another field's value
+/// as their interrupt state.
+#[cfg(any(test, target_arch = "riscv64"))]
+pub const RISCV_SIE_OFFSET: usize = 16 * 8;
+
 // The offset above must match the struct: a drift here would make
 // `switch()` load `sscratch` from the wrong slot (another task's
 // frame, or a register value) — silent corruption on the first
@@ -185,6 +222,8 @@ const _: () = assert!(
 const _: () = assert!(
     core::mem::offset_of!(Context, satp_root) == RISCV_SATP_ROOT_OFFSET
 );
+#[cfg(target_arch = "riscv64")]
+const _: () = assert!(core::mem::offset_of!(Context, sie) == RISCV_SIE_OFFSET);
 #[cfg(target_arch = "riscv64")]
 const _: () = assert!(core::mem::offset_of!(Context, sp) == 0);
 
@@ -237,6 +276,9 @@ impl Context {
             s11: 0,
             trap_frame: 0,
             satp_root: 0,
+            // Fresh task: interrupts on (see the field doc);
+            // the kernel clears this for a fresh user task.
+            sie: 1,
         }
     }
 }
@@ -278,6 +320,9 @@ impl Default for Context {
             s11: 0,
             trap_frame: 0,
             satp_root: 0,
+            // Fresh task: interrupts on (see the field doc);
+            // the kernel clears this for a fresh user task.
+            sie: 1,
         }
     }
 }
@@ -645,8 +690,8 @@ pub unsafe fn switch(from: *mut Context, to: *const Context) {
 /// ever held across the suspendable call.
 ///
 /// It has a second extra step x86 does not need, and the one that
-/// froze the boot (fix round 3): it re-enables supervisor
-/// interrupts (`csrsi sstatus, 2` — SIE, bit 1) before `ret`.
+/// froze the boot (fix round 3): it restores the incoming task's
+/// saved supervisor-interrupt state (`Context.sie`) before `ret`.
 /// Trap entry hardware clears SIE (the old value moves to SPIE),
 /// and `switch()` bypasses the trap-entry return — it `ret`s
 /// directly into the new task, so no `sret` ever restores SIE. The
@@ -655,13 +700,40 @@ pub unsafe fn switch(from: *mut Context, to: *const Context) {
 /// could never preempt again, `pick_next` never ran again, and init
 /// (Ready, priority 5) never ran — ticks froze at 4, one first tick
 /// per hart. The same SIE gate kills UART RX, which is why typing
-/// never worked. The re-enable must happen here, in the asm, after
-/// the stack/sscratch swap and register reloads — enabling SIE in
-/// Rust before the call would let a nested timer trap land on the
-/// outgoing task's stack/frame before the swap. Pre-filling a fresh
-/// task's saved `sstatus` with SPIE alone does NOT fix this: kernel
-/// tasks are entered by `switch()`/`ret`, never `sret`, so nothing
-/// else ever restores SIE.
+/// never worked. Pre-filling a fresh task's saved `sstatus` with
+/// SPIE alone does NOT fix this: kernel tasks are entered by
+/// `switch()`/`ret`, never `sret`, so nothing else ever restores
+/// SIE.
+///
+/// Round 3 restored SIE *unconditionally* (`csrsi sstatus, 2`
+/// before every `ret`), which is the mirror-image bug
+/// (2026-12-27, the Bug 2 family one level up): every switch path
+/// originates inside the trap handler (timer preemption, yield,
+/// IPC block), so a task suspended there resumed inside the
+/// handler with SIE=1. A nested tick in that window re-enters
+/// trap entry against the task's own frame and overwrites it
+/// (`sepc` = a handler PC, the user context lost — the trap
+/// return then `sret`s back into the handler), and a nested tick
+/// landing while the resumed handler holds the scheduler lock
+/// spins on that lock forever on the same hart. SIE is therefore
+/// per-task saved state, exactly like the callee-saved registers:
+/// `switch()` first captures the outgoing task's SIE into its
+/// `Context.sie`, clears SIE for the whole swap (a trap mid-swap
+/// would find the incoming stack with the outgoing frame and the
+/// scheduler already naming the incoming task), then restores
+/// the incoming task's saved SIE just before `ret`. A task
+/// suspended in the handler captured 0 and resumes with
+/// interrupts off until its trap return `sret`s via SPIE; a fresh
+/// kernel task starts at 1 (round 3's freeze stays fixed); a
+/// fresh user task is cleared to 0 by the kernel, so no trap can
+/// land in its entry stub before the `sret` that consumes the
+/// frame's user entry PC. The one-instruction window between the
+/// conditional `csrsi` and `ret` can only trap for a task whose
+/// saved SIE is 1 — fresh or suspended in normal kernel code —
+/// where the frame holds no live trap state (virgin, or already
+/// consumed by an `sret`) and stack/sscratch/scheduler already
+/// agree on the incoming task, so the nested trap is ordinary
+/// preemption, not corruption.
 ///
 /// And a third extra step (fix round 11): after loading the
 /// incoming frame pointer into `t0`, it restores `tp` from the
@@ -695,6 +767,16 @@ pub unsafe fn switch(from: *mut Context, to: *const Context) {
 #[unsafe(naked)]
 pub unsafe extern "C" fn switch(from: *mut Context, to: *const Context) {
     core::arch::naked_asm!(
+        // Capture the outgoing task's SIE, then interrupts OFF
+        // for the whole swap (2026-12-27 — see the doc comment:
+        // SIE is per-task state; a handler-suspended task must
+        // resume with it off, and no trap may land mid-swap).
+        // t0 is caller-saved scratch at a switch boundary.
+        "csrr t0, sstatus",
+        "andi t0, t0, 2",
+        "srli t0, t0, 1",
+        "sd t0, {sie_off}(a0)",
+        "csrci sstatus, 2",
         "addi sp, sp, -104",
         "sd ra, 0(sp)",
         "sd s0, 8(sp)",
@@ -731,14 +813,19 @@ pub unsafe extern "C" fn switch(from: *mut Context, to: *const Context) {
         "ld s10, 88(sp)",
         "ld s11, 96(sp)",
         "addi sp, sp, 104",
-        // Fix round 3: re-enable SIE before `ret` (see the doc
-        // comment above — without this, the first timer tick
-        // leaves the incoming task running with SIE=0 forever,
-        // and the scheduler never preempts again).
+        // Restore the incoming task's saved SIE before `ret`
+        // (fix round 3 + 2026-12-27 — see the doc comment: a
+        // fresh kernel task's saved 1 keeps preemption alive; a
+        // handler-suspended task's saved 0 keeps the nested-trap
+        // window shut until its trap return).
+        "ld t0, {sie_off}(a1)",
+        "beqz t0, 1f",
         "csrsi sstatus, 2",
+        "1:",
         "ret",
         trap_off = const RISCV_TRAP_FRAME_OFFSET,
         hart_off = const RISCV_TRAP_FRAME_HART_ID_OFFSET,
+        sie_off = const RISCV_SIE_OFFSET,
     );
 }
 
@@ -791,12 +878,17 @@ pub unsafe fn enter(to: *const Context) -> ! {
 /// [`prepare_initial_stack_riscv_raw`]); for a resumed task, right
 /// after its own `switch()` call.
 ///
-/// Like [`switch`], it re-enables SIE (`csrsi sstatus, 2`) before
-/// `ret`: `enter()` is used by `exit_current_task`, and it has the
+/// Like [`switch`], it restores the incoming task's saved SIE
+/// (`Context.sie`) before `ret`, with SIE cleared for the whole
+/// swap: `enter()` is used by `exit_current_task`, and it has the
 /// identical flaw — the exiting task's trap handler already cleared
 /// SIE, and `enter()` bypasses the trap return just as `switch()`
 /// does. Fixing only `switch()` would move the freeze to the first
-/// task exit. It also restores `tp` from the incoming frame's
+/// task exit, and restoring SIE unconditionally here would reopen
+/// the resume-in-handler nested-trap window for every task first
+/// reached after an exit (2026-12-27 — see [`switch`]). There is
+/// no outgoing capture: the exiting context is abandoned. It also
+/// restores `tp` from the incoming frame's
 /// `hart_id`, exactly as `switch()` does (fix round 11 — see the
 /// `switch()` doc comment: a stale `tp` makes `scheduler()` index
 /// the wrong hart's scheduler).
@@ -808,6 +900,9 @@ pub unsafe fn enter(to: *const Context) -> ! {
 #[unsafe(naked)]
 pub unsafe extern "C" fn enter(to: *const Context) -> ! {
     core::arch::naked_asm!(
+        // Interrupts OFF for the whole swap; the incoming task's
+        // saved SIE is restored below (2026-12-27 — see switch()).
+        "csrci sstatus, 2",
         "ld sp, 0(a0)",
         "ld t0, {trap_off}(a0)",
         // Fix round 11: restore tp from the incoming frame's
@@ -828,11 +923,15 @@ pub unsafe extern "C" fn enter(to: *const Context) -> ! {
         "ld s10, 88(sp)",
         "ld s11, 96(sp)",
         "addi sp, sp, 104",
-        // Fix round 3: same SIE re-enable as `switch()` above.
+        // Restore the incoming task's saved SIE, as `switch()`.
+        "ld t0, {sie_off}(a0)",
+        "beqz t0, 1f",
         "csrsi sstatus, 2",
+        "1:",
         "ret",
         trap_off = const RISCV_TRAP_FRAME_OFFSET,
         hart_off = const RISCV_TRAP_FRAME_HART_ID_OFFSET,
+        sie_off = const RISCV_SIE_OFFSET,
     );
 }
 
@@ -1098,19 +1197,18 @@ mod tests {
     // not by execution.
 
     #[test]
-    fn riscv_switch_and_enter_reenable_sie_in_asm() {
-        // Fix round 3, pinned on the host: the riscv `switch()` /
-        // `enter()` naked asm cannot execute here, so this test
-        // pins the source instead. Trap entry clears SIE and
-        // `switch()` / `enter()` bypass the trap return (`ret`,
-        // never `sret`), so without `csrsi sstatus, 2` the first
-        // timer tick leaves the incoming task running with SIE=0
-        // forever and the scheduler never preempts again (ticks
-        // froze at 4, init never ran, typing dead). A source edit
-        // that drops the line fails here, on the host, instead of
-        // freezing a boot on the box. The disassembly check in the
-        // gate is the second leg: it proves the line survived
-        // compilation into the ELF.
+    fn riscv_switch_and_enter_save_and_restore_sie_in_asm() {
+        // Fix round 3 + 2026-12-27, pinned on the host: the riscv
+        // `switch()` / `enter()` naked asm cannot execute here, so
+        // this test pins the source instead. SIE is per-task saved
+        // state (`Context.sie`): `switch()` captures the outgoing
+        // task's SIE and clears it for the swap, both restore the
+        // incoming task's saved value conditionally before `ret`.
+        // Round 3's unconditional `csrsi` froze nothing but resumed
+        // handler-suspended tasks with SIE=1 (nested tick overwrites
+        // the frame / spins on the scheduler lock); dropping the
+        // restore entirely re-freezes the boot (ticks froze at 4).
+        // Either edit fails here, on the host, instead of on the box.
         let src = include_str!("context.rs");
         for name in ["switch", "enter"] {
             // Anchor on the riscv64 gate + naked attribute + the
@@ -1126,18 +1224,84 @@ mod tests {
             let body = &src[start..];
             let end = body.find("\n}").expect("fn closes");
             let body = &body[..end];
-            let csrsi = body
-                .find("\"csrsi sstatus, 2\"")
-                .unwrap_or_else(|| panic!("riscv {name}() must re-enable SIE"));
-            // The re-enable is the last instruction before `ret`:
-            // the line after it is the return.
-            let after = &body[csrsi..];
-            let line_end = after.find('\n').expect("csrsi line ends");
-            let next_line = after[line_end + 1..].trim_start();
+            // SIE cleared before the stack swap: the csrci precedes
+            // the first stack instruction of each body.
+            let csrci = body
+                .find("\"csrci sstatus, 2\"")
+                .unwrap_or_else(|| panic!("riscv {name}() must clear SIE for the swap"));
+            let stack_op = if name == "switch" {
+                body.find("\"addi sp, sp, -104\"")
+            } else {
+                body.find("\"ld sp, 0(a0)\"")
+            }
+            .unwrap_or_else(|| panic!("riscv {name}() stack swap not found"));
             assert!(
-                next_line.starts_with("\"ret\""),
-                "riscv {name}(): csrsi sstatus, 2 must sit immediately before ret"
+                csrci < stack_op,
+                "riscv {name}(): csrci sstatus, 2 must precede the stack swap"
             );
+            // Conditional restore of the incoming saved SIE, in
+            // order: load, test, set, ret. No unconditional csrsi.
+            let tail = &body[body
+                .rfind("\"ld t0, {sie_off}")
+                .unwrap_or_else(|| panic!("riscv {name}() must load saved SIE"))..];
+            let beqz = tail.find("\"beqz t0, 1f\"").expect("conditional restore");
+            let csrsi = tail.find("\"csrsi sstatus, 2\"").expect("restore set");
+            let ret = tail.find("\"ret\"").expect("ret");
+            assert!(
+                beqz < csrsi && csrsi < ret,
+                "riscv {name}(): saved-SIE restore must be beqz, csrsi, ret in order"
+            );
+            assert_eq!(
+                body.matches("\"csrsi sstatus, 2\"").count(),
+                1,
+                "riscv {name}(): exactly one csrsi, the conditional restore"
+            );
+        }
+        // switch() additionally captures the outgoing SIE into
+        // from.sie BEFORE clearing it — capture after the csrci
+        // would save 0 for every task and re-freeze kernel tasks
+        // suspended in normal code.
+        let anchor = "#[cfg(target_arch = \"riscv64\")]\n#[unsafe(naked)]\npub unsafe extern \"C\" fn switch(";
+        let body = &src[src.find(anchor).expect("riscv switch()")..];
+        let body = &body[..body.find("\n}").expect("fn closes")];
+        let capture = body
+            .find("\"sd t0, {sie_off}(a0)\"")
+            .expect("switch() must capture outgoing SIE");
+        let csrci = body.find("\"csrci sstatus, 2\"").expect("csrci");
+        assert!(
+            capture < csrci,
+            "switch(): outgoing SIE capture must precede the csrci"
+        );
+    }
+
+    #[test]
+    fn x86_switch_and_enter_never_touch_if_in_asm() {
+        // 2026-12-29 audit, pinned on the host: x86 IF needs no
+        // per-task save/restore in switch()/enter() (see the module
+        // safety docs) — gate clears IF, iretq restores it, fresh
+        // ring-3 frames carry IF=1, worker_entry stis. The failure
+        // this guards is a well-meant "fix" copying riscv round 3:
+        // an unconditional sti before ret would resume tasks
+        // suspended inside the IRQ/syscall handler with IF=1, so a
+        // nested tick runs on the handler stack and can spin on the
+        // scheduler lock the resumed handler is about to take.
+        let src = include_str!("context.rs");
+        for name in ["switch", "enter"] {
+            let anchor = format!(
+                "#[cfg(target_arch = \"x86_64\")]\n#[unsafe(naked)]\npub unsafe extern \"C\" fn {name}("
+            );
+            let start = src
+                .find(&anchor)
+                .unwrap_or_else(|| panic!("x86 {name}() not found"));
+            let body = &src[start..];
+            let end = body.find("\n}").expect("fn closes");
+            let body = &body[..end];
+            for forbidden in ["\"sti\"", "\"cli\"", "\"pushfq\"", "\"popfq\""] {
+                assert!(
+                    !body.contains(forbidden),
+                    "x86 {name}() must not contain {forbidden}: IF is gate/iretq state, not switch state"
+                );
+            }
         }
     }
 
@@ -1263,6 +1427,13 @@ mod tests {
         assert_eq!(RISCV_SATP_ROOT_OFFSET, 15 * 8);
         assert_eq!(RISCV_SATP_ROOT_OFFSET, 120);
         assert_eq!(RISCV_SATP_ROOT_OFFSET, RISCV_TRAP_FRAME_OFFSET + 8);
+        // The saved SIE sits in the slot after the page-table
+        // root: 128. The switch/enter asm stores/loads it there;
+        // a drift would resume tasks with another field's value
+        // as their interrupt state.
+        assert_eq!(RISCV_SIE_OFFSET, 16 * 8);
+        assert_eq!(RISCV_SIE_OFFSET, 128);
+        assert_eq!(RISCV_SIE_OFFSET, RISCV_SATP_ROOT_OFFSET + 8);
         // The hart id lives at offset 288 inside the trap frame
         // itself (see `RiscvTrapFrame::hart_id` in the kernel's
         // `frame.rs`, pinned there by `offset_of!`): the riscv
