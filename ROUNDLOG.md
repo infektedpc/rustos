@@ -342,3 +342,48 @@ x86_64-unknown-none (panic handlers only compile there). NOT
 boot-proven; prior on-box proofs still owed: arena `-m 2048M`
 boot, initramfs verdict, Bug 2 + per-task SIE emulator/QEMU
 boots. No push (held); local only.
+
+## Duplicate task id / id exhaustion — 2026-12-29 round (FIXED locally, boot proof owed)
+
+Same boot23 pid-collision class, at the scheduler boundary the
+kernel's pid bump never covered: `Scheduler::add_existing`
+accepted a task whose id was already in the list. `task(id)`,
+`current`, and `context_switch` all resolve by first match, so
+the duplicate record was unreachable by id while the
+round-robin scan could still pick it. The hand-picked-id
+callers (`init_hart_tasks`: idle 0 / worker-a 1 / worker-b 2
+per hart; x86 `init_tasks`: idle 0) had no guard at all — a
+double init of one hart silently doubled its task list. The
+counters also wrapped: `add_existing(u64::MAX)`, `next_task_id`
+over a MAX id, and `add_task` past MAX all did `+ 1`, which in
+a release build wraps to 0 — idle's id.
+
+Fix: `add_existing` panics on a duplicate id, list unchanged
+(fail stop over silent corruption; the riscv `add_user_task`
+bump already guarantees uniqueness on that path, so no live
+caller trips it). `add_task`/`add_user_task` allocate through
+`alloc_id`, which panics if the candidate is already present
+and saturates the counter at `u64::MAX` (assignable once, then
+the presence check fires). `next_task_id` saturates instead of
+wrapping, and the kernel's uniqueness bump in riscv
+`add_user_task` is `checked_add` + expect, so exhaustion can
+never walk back into id 0.
+
+Files: `rustos-scheduler/src/scheduler.rs` (`alloc_id`,
+`add_existing`/`next_task_id` guards + docs, tests
+`add_existing_rejects_a_duplicate_id_and_leaves_the_list_unchanged`
+and `id_exhaustion_fails_stop_instead_of_wrapping_to_idle`),
+`rustos-kernel/src/arch/riscv64/interrupts.rs` (checked bump).
+
+Gates: scheduler host 54/54 (was 52, +2); kernel host 253/253;
+`cargo build` clean for riscv64gc-unknown-none-elf and
+x86_64-unknown-none; clippy warnings all pre-existing, none in
+changed lines; `cargo fmt --check` drift pre-existing
+(context.rs etc.), new code formatted. Disk: df 117G free of
+150G but quota ENOSPC hit the scheduler doctest temp file;
+cleaned only this project's `target/*/debug/incremental` +
+`examples` (~593 MB), then write-ok and all gates ran. NOT
+boot-proven (no live-path behaviour change; duplicate init
+would now panic instead of doubling); prior on-box proofs
+still owed: arena `-m 2048M` boot, initramfs verdict, Bug 2 +
+per-task SIE emulator/QEMU boots. No push (held); local only.

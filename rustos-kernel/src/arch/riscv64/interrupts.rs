@@ -488,7 +488,12 @@ pub fn add_user_task(
         let mut scheduler = super::tasks::scheduler().lock();
         let mut id = scheduler.next_task_id();
         while scheduler.task(id).is_some() {
-            id = TaskId(id.0 + 1);
+            // Checked, not wrapping: `next_task_id` saturates at
+            // u64::MAX when the id space is exhausted, and a wrap
+            // here would walk back into idle's id 0 (release
+            // builds do not panic on overflow). Exhaustion is
+            // fatal; a duplicate pid is corruption.
+            id = TaskId(id.0.checked_add(1).expect("task id space exhausted"));
         }
         let task =
             Task::new_for_user(id, name, priority, sp, top, USER_KERNEL_STACK_SIZE, stub);

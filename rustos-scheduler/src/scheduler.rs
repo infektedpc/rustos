@@ -127,6 +127,28 @@ impl Scheduler {
         self.switches
     }
 
+    /// Allocate the next task id. Ids are never reused (exited
+    /// tasks keep their record — no reaper yet), so exhaustion is
+    /// fatal rather than a wrap: a wrapped counter would hand out
+    /// an id already in the list (idle's 0 first), and every
+    /// `task(id)` / `current` / `context_switch` lookup after
+    /// that resolves to the wrong task. The candidate is also
+    /// checked against the list itself, so an `add_existing` with
+    /// a hand-picked id ahead of the counter can never be
+    /// reissued by `add_task`/`add_user_task` either.
+    fn alloc_id(&mut self) -> TaskId {
+        let id = TaskId(self.next_id);
+        assert!(
+            self.task(id).is_none(),
+            "task id {} already in use (id space exhausted or duplicate)",
+            id.0
+        );
+        // Saturate at u64::MAX: that id may still be handed out
+        // once (above), after which the presence check panics.
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
     /// Create a task from a prepared stack and add it in `Ready` state.
     /// `initial_rsp` must come from [`Task::prepare_stack`]; see
     /// [`Task::new`]. Returns the assigned id.
@@ -139,8 +161,7 @@ impl Scheduler {
         stack_size: usize,
         entry: TaskEntry,
     ) -> TaskId {
-        let id = TaskId(self.next_id);
-        self.next_id += 1;
+        let id = self.alloc_id();
         self.tasks.push(Task::new(
             id, name, priority, initial_rsp, stack_top, stack_size, entry,
         ));
@@ -161,8 +182,7 @@ impl Scheduler {
         stack_size: usize,
         entry_rip: u64,
     ) -> TaskId {
-        let id = TaskId(self.next_id);
-        self.next_id += 1;
+        let id = self.alloc_id();
         self.tasks.push(Task::new_for_user(
             id, name, priority, initial_rsp, stack_top, stack_size, entry_rip,
         ));
@@ -171,10 +191,28 @@ impl Scheduler {
 
     /// Add a task that was already constructed (e.g. by tests).
     /// Its id is kept; the scheduler's id counter moves past it.
+    ///
+    /// Panics if the id is already in the list. A duplicate id is
+    /// never a recoverable state: `task(id)`, `current`, and
+    /// `context_switch` all resolve by first match, so the second
+    /// record would be unreachable by id while still being picked
+    /// by the round-robin scan — the boot23 pid-collision class
+    /// (init allocated pid 1 over worker-a), which the kernel's
+    /// pid bump in `add_user_task` only guards on that one path.
+    /// The other callers hand-pick ids (`init_hart_tasks` adds
+    /// idle 0 / worker-a 1 / worker-b 2 per hart), so a double
+    /// init of one hart must fail stop here instead of silently
+    /// doubling its task list. The list is left unchanged.
     pub fn add_existing(&mut self, task: Task) -> TaskId {
         let id = task.id;
+        assert!(
+            self.task(id).is_none(),
+            "duplicate task id {} ({})",
+            id.0,
+            task.name
+        );
         if id.0 >= self.next_id {
-            self.next_id = id.0 + 1;
+            self.next_id = id.0.saturating_add(1);
         }
         self.tasks.push(task);
         id
@@ -192,8 +230,21 @@ impl Scheduler {
     /// Callers must hold the scheduler lock with interrupts off:
     /// a tick between this read and the `add_existing` below
     /// could hand out the same pid twice.
+    ///
+    /// Saturates at `u64::MAX` when that id is already present
+    /// (id space exhausted): the result is then an id in use, so
+    /// the caller's uniqueness bump / `add_existing` duplicate
+    /// check fails stop instead of this wrapping to 0 — idle's
+    /// id — in a release build.
     pub fn next_task_id(&self) -> TaskId {
-        TaskId(self.tasks.iter().map(|t| t.id.0).max().unwrap_or(0) + 1)
+        TaskId(
+            self.tasks
+                .iter()
+                .map(|t| t.id.0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        )
     }
 
     /// Pick the next task to run: highest-priority `Ready` task,
@@ -495,6 +546,63 @@ mod tests {
         assert_eq!(sched.next_task_id(), TaskId(4));
         sched.exit(ids[2], 0);
         assert_eq!(sched.next_task_id(), TaskId(4));
+    }
+
+    fn existing_task(id: u64, name: &'static str) -> Task {
+        let buf = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 8192]));
+        let rsp =
+            unsafe { Task::prepare_stack(buf.as_mut_ptr(), buf.len(), idle_entry) }.expect("stack");
+        let top = buf.as_ptr() as u64 + buf.len() as u64;
+        Task::new(TaskId(id), name, 5, rsp, top, buf.len(), idle_entry)
+    }
+
+    #[test]
+    fn add_existing_rejects_a_duplicate_id_and_leaves_the_list_unchanged() {
+        // The boot23 collision class, at the scheduler boundary:
+        // `init_hart_tasks` hand-picks idle 0 / worker-a 1 /
+        // worker-b 2, so initialising one hart twice used to
+        // silently double its list — `task(0)` kept resolving to
+        // the first idle while the scan could pick the second.
+        // Now it fails stop, and the original list is untouched.
+        let mut sched = Scheduler::new();
+        sched.add_existing(existing_task(0, "idle"));
+        sched.add_existing(existing_task(1, "worker-a"));
+        let dup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sched.add_existing(existing_task(0, "idle-again"));
+        }));
+        assert!(dup.is_err(), "duplicate id 0 must panic");
+        assert_eq!(sched.task_count(), 2);
+        assert_eq!(sched.task(TaskId(0)).unwrap().name, "idle");
+        assert_eq!(sched.next_task_id(), TaskId(2));
+        // A fresh id still lands after the rejected duplicate.
+        sched.add_existing(existing_task(2, "worker-b"));
+        assert_eq!(sched.task_count(), 3);
+    }
+
+    #[test]
+    fn id_exhaustion_fails_stop_instead_of_wrapping_to_idle() {
+        // u64::MAX is assignable once; after that every allocator
+        // must fail stop rather than wrap to 0 (idle's id) — in a
+        // release build the old `+ 1` wrapped silently.
+        let mut sched = Scheduler::new();
+        sched.add_existing(existing_task(0, "idle"));
+        sched.add_existing(existing_task(u64::MAX, "last"));
+        // next_task_id saturates onto the in-use MAX, so a
+        // caller's uniqueness bump / duplicate check sees it.
+        assert_eq!(sched.next_task_id(), TaskId(u64::MAX));
+        assert!(sched.task(sched.next_task_id()).is_some());
+        // add_task's counter saturated at MAX too: it must panic
+        // on the presence check, not hand MAX (or 0) out again.
+        let buf = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u8; 8192]));
+        let rsp = unsafe { Task::prepare_stack(buf.as_mut_ptr(), buf.len(), idle_entry) }
+            .expect("stack");
+        let top = buf.as_ptr() as u64 + buf.len() as u64;
+        let alloc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sched.add_task("one-too-many", 5, rsp, top, buf.len(), idle_entry)
+        }));
+        assert!(alloc.is_err(), "exhausted id space must panic");
+        assert_eq!(sched.task_count(), 2);
+        assert_eq!(sched.task(TaskId(0)).unwrap().name, "idle");
     }
 
     #[test]
