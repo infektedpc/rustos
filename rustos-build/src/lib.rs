@@ -349,7 +349,7 @@ pub fn test_args_for(name: &str) -> Vec<&'static str> {
 ///   booting system and not a kernel dep.
 /// * `rustos-image`, `rustos-bootloader`, `rustos-runner`,
 ///   `rustos-installer`, `rustos-toolchain`, `rustos-build` — host
-///   tools. They run on Joel's box (std), never on the target.
+///   tools. They run on the development workstation (std), never on the target.
 /// * `rustos-fs`'s `rustos-mkfs` *binary* is host-only too — the
 ///   check below is `--lib` (with the `no_std` feature, the mode the
 ///   kernel already uses) for that reason.

@@ -75,7 +75,7 @@ use crate::ahci::Mmio;
 pub const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976;
 /// Legacy transport version: the device speaks the virtio 0.9
 /// queue layout (QueueNum/QueueAlign/QueuePFN, one contiguous
-/// block per queue). Joel's QEMU reports 1 on every slot — the
+/// block per queue). the reference QEMU setup reports 1 on every slot — the
 /// "QEMU reports 2" assumption the driver used to carry was
 /// wrong for his box (probe-dump, three boots).
 pub const VIRTIO_MMIO_VERSION_LEGACY: u32 = 1;
@@ -544,7 +544,7 @@ mod tests {
 
     #[test]
     fn probe_accepts_a_legacy_block_device() {
-        // Joel's QEMU reports version 1 on every slot: the
+        // the reference QEMU setup reports version 1 on every slot: the
         // probe must accept it as a legacy negotiation, not
         // reject it (the probe-dump verdict was BAD_VERSION on
         // all 8 slots because version 1 was refused).

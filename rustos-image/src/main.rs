@@ -1,3 +1,8 @@
+//! `rustos-image` — build and inspect RustOS disk images.
+//!
+//! Headless build tool: it lays out the kernel and rustfs
+//! partitions of the image that boots into the desktop UI.
+
 use rustos_image::{
     append_rustfs_partition, build_image, build_rustfs_disk, inspect_image, ImageOptions,
     PartitionScheme,
@@ -5,6 +10,9 @@ use rustos_image::{
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+/// Return the image tool's help text.
+/// Headless build tool; it produces the disk images the UI boots
+/// from.
 fn usage() -> &'static str {
     "rustos-image — build/inspect RustOS disk images\n\n\
      USAGE:\n  \
@@ -14,12 +22,17 @@ fn usage() -> &'static str {
      rustos-image build-rustfs-disk --rustfs <rustfs.img> --out <disk-riscv.img>\n"
 }
 
+/// Return the value following `flag` in `args`, if present.
+/// Headless argument helper for the image subcommands.
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2)
         .find(|w| w[0] == flag)
         .map(|w| w[1].clone())
 }
 
+/// Dispatch the image subcommands (build, inspect, append-rustfs,
+/// build-rustfs-disk).
+/// Headless; no UI surface.
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {

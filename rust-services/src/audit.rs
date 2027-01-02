@@ -8,7 +8,7 @@
 //! ```json
 //! {"seq":413,"ts":"2026-12-16T23:52:03+00:00",
 //!  "principal":"agent:hello-nurse","act":"services",
-//!  "method":"files.write","path":"/home/erin/notes.txt",
+//!  "method":"files.write","path":"/home/operator/notes.txt",
 //!  "data_bytes":128,"result":"denied","code":"denied",
 //!  "prev_hash":"…","hash":"…"}
 //! ```
@@ -493,7 +493,7 @@ mod tests {
             json!({"path": "/etc/x", "data_bytes": 3}),
         );
         log.record(
-            Some("erin@seat0"),
+            Some("operator@seat0"),
             Some("identity.revoke"),
             "ok",
             json!({"target": "agent:hello-nurse"}),

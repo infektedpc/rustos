@@ -1952,7 +1952,7 @@ mod tests {
 
     #[test]
     fn legacy_bring_up_succeeds_without_version_1() {
-        // Joel's QEMU reports transport version 1 on every slot:
+        // the reference QEMU setup reports transport version 1 on every slot:
         // the driver must bring the device up without VERSION_1
         // and program both queues the legacy way.
         let mut dev = sim_input_legacy();

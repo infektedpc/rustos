@@ -120,7 +120,7 @@ pub struct Identity {
 
 impl Identity {
     /// The canonical principal string (AGENTIC.md §3.1):
-    /// `erin@seat0`, `component:terminal`, `agent:hello-nurse`,
+    /// `operator@seat0`, `component:terminal`, `agent:hello-nurse`,
     /// `task:keep-risky-green`. Task principals gain the `#n`
     /// instance suffix when task objects mint them at runtime
     /// (Stage A4); a config-defined task is the bare name
@@ -227,8 +227,8 @@ mod tests {
     #[test]
     fn principal_strings() {
         assert_eq!(
-            identity("erin", IdentityKind::Human).principal(),
-            "erin@seat0"
+            identity("operator", IdentityKind::Human).principal(),
+            "operator@seat0"
         );
         assert_eq!(
             identity("terminal", IdentityKind::Component).principal(),
@@ -255,13 +255,13 @@ mod tests {
 
     #[test]
     fn name_validation() {
-        assert!(validate_name("erin").is_ok());
+        assert!(validate_name("operator").is_ok());
         assert!(validate_name("hello-nurse").is_ok());
         assert!(validate_name("shell.dock_2").is_ok());
         assert!(validate_name("").is_err());
         assert!(validate_name("has space").is_err());
         assert!(validate_name("agent:spoof").is_err());
-        assert!(validate_name("erin@seat0").is_err());
+        assert!(validate_name("operator@seat0").is_err());
     }
 
     #[test]

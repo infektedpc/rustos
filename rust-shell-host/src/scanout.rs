@@ -8,7 +8,8 @@
 //! than depending on rust-compositor (which drags wgpu/Wayland
 //! into this binary); extracting a shared `rust-drm` crate is
 //! the documented seam. No DRM card exists in the sandbox, so
-//! the DRM path is compile-proven only until Joel's box / QEMU.
+//! the DRM path is compile-proven only until it runs on a
+//! development workstation under QEMU.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
@@ -240,7 +241,7 @@ impl Scanout for DrmScanout {
         drop(mapping);
         // Writing pixels is not enough on virtio-gpu: without a
         // dirty-fb notification the host keeps showing the
-        // initial black scanout (proven on Joel's box
+        // initial black scanout (proven on the development workstation
         // 2026-12-18 in rust-compositor, fixed there in 64c7b29;
         // same present shape here). Full-frame clip.
         let clip = drm::control::ClipRect::new(

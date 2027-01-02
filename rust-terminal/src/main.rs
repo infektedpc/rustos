@@ -18,6 +18,9 @@
 
 use rust_terminal::{run, TerminalOptions};
 
+/// Print the terminal command line to stderr and exit 2.
+/// Headless: the terminal window itself is drawn by
+/// `rust_terminal::run`.
 fn usage() -> ! {
     eprintln!(
         "usage: rust-terminal [--socket <wayland-socket>] [--width <px>] [--height <px>] [program [args...]]"
@@ -25,6 +28,8 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+/// Parse terminal flags and the optional program, then run the
+/// terminal UI hosting that program in a PTY until the child exits.
 fn main() {
     let mut opts = TerminalOptions::default();
     let mut args = std::env::args().skip(1);

@@ -71,6 +71,10 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 
 #[cfg(target_arch = "x86_64")]
+/// x86_64 kernel entry from the bootloader: bring up serial, GDT/IDT,
+/// paging, and heap, then start userspace.
+/// Owns the framebuffer/console the bare-metal UI draws on.
+/// no_std, never returns.
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // Serial first: port I/O cannot fault, so this is safe before the
     // IDT is up — and it proves the kernel started even if everything

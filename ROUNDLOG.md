@@ -12,7 +12,7 @@ Two root causes, both fixed; the compositor now stays alive.
   (151 tp-writing instructions in the compositor binary), so
   `current_pid()` read the wrong scheduler, returned 0, and
   `gpu::take_over(0)` failed with `-EINVAL`. Confirmed on QEMU by
-  Joel (BOOT21/22): `DIAG fb_takeover pid=N res=Ok(())` only after
+  the on-box run (BOOT21/22): `DIAG fb_takeover pid=N res=Ok(())` only after
   this fix; before it every compositor pid exited 1.
 - Fix (xv6-style, trap entry installs the hart id from the frame):
   - `rustos-kernel/src/arch/riscv64/frame.rs`: `RiscvTrapFrame`
@@ -117,13 +117,13 @@ Two root causes, both fixed; the compositor now stays alive.
   `boot9-diag4.log` (fault reproduced), `boot9-diag5.log`
   (clean 2G steps, compositor alive, shell fully responsive),
   `boot9-diag6.log` (repeat run).
-- QEMU cross-check (Joel, BOOT21/22): the compositor alloc
+- QEMU cross-check (on-box, BOOT21/22): the compositor alloc
   panic and the `fb_takeover Ok` lines reproduce there, so both
   Bug 1 fixes help QEMU too. No QEMU boot was run in the sandbox
   (no QEMU here); the 0x40120 fault has not been observed on
   QEMU yet.
 
-## Push (queued for Joel's tap — DO NOT push without it)
+## Push (queued for maintainer approval — DO NOT push without it)
 
 Local kernel head is past `aa4180c` (fix rounds 1–8). Changed
 files (RustOS workspace, `~/workspace/rust-os/`):

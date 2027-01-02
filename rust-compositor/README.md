@@ -267,7 +267,7 @@ RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target x86_64-
 #   ... static-pie linked
 ```
 
-The RISC-V musl target needs the cross linker on Joel's box
+The RISC-V musl target needs the cross linker on the development workstation
 (`CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER=riscv64-linux-musl-gcc`,
 same as `rust-init`); it cannot be linked on this VM.
 

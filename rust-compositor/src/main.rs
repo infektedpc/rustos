@@ -29,11 +29,16 @@
 use rust_compositor::compositor::take_passed_fd;
 use rust_compositor::{default_socket_path, Compositor, MockBackend, RealBackend, SoftwareBackend};
 
+/// Print the compositor command line to stderr and exit 2.
+/// Headless: this binary owns the display the UI clients draw into.
 fn usage() -> ! {
     eprintln!("usage: rust-compositor [--gpu-fd <n>] [--input-fd <n>] [--seat-socket <path>] [--mock] [--frames <n>] [--wayland] [--wayland-socket <path>]");
     std::process::exit(2);
 }
 
+/// Parse compositor flags, claim the passed GPU/input fds, and run
+/// the compositor that presents every UI client's frames, falling
+/// back to software rendering when no wgpu adapter exists.
 fn main() {
     let mut gpu_fd_num = 3i32;
     let mut input_fd_num = 4i32;

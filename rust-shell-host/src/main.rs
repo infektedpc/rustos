@@ -21,6 +21,8 @@ use rust_shell_host::host::{run_legacy_and_present, start_host};
 use rust_shell_host::protocol::SeatEvent;
 use rust_shell_host::scanout::{DrmScanout, MockScanout, Scanout};
 
+/// Print the host command line to stderr and return exit code 2.
+/// The desktop UI is presented by the host's scanout, not this text.
 fn usage() -> ExitCode {
     eprintln!(
         "usage: rust-shell-host --config PATH [serve]\n\
@@ -30,6 +32,9 @@ fn usage() -> ExitCode {
     ExitCode::from(2)
 }
 
+/// Build the configured scanout, degrading a failed DRM scanout to
+/// mock (frames to a PPM) so the desktop UI session still runs
+/// headless.
 fn make_scanout(config: &HostConfig) -> Result<Box<dyn Scanout>, String> {
     match make_scanout_inner(config) {
         Ok(scanout) => Ok(scanout),
@@ -51,6 +56,8 @@ fn make_scanout(config: &HostConfig) -> Result<Box<dyn Scanout>, String> {
     }
 }
 
+/// Build exactly the configured scanout (mock or DRM from fd/card)
+/// with no fallback; `make_scanout` owns the degrade policy.
 fn make_scanout_inner(config: &HostConfig) -> Result<Box<dyn Scanout>, String> {
     match config.scanout.as_str() {
         "mock" => Ok(Box::new(MockScanout::new(config.ppm_out.clone()))),
@@ -76,6 +83,8 @@ fn make_scanout_inner(config: &HostConfig) -> Result<Box<dyn Scanout>, String> {
 
 use std::os::fd::FromRawFd;
 
+/// Dispatch serve/legacy-once/provision: host the desktop UI runtime,
+/// present its frames to scanout, and translate seat input for it.
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let mut config_path: Option<PathBuf> = None;
@@ -264,8 +273,8 @@ mod tests {
     /// Pins current wrapper behaviour, flagged in PLAN.md as a
     /// decision to confirm: scanout=drm with neither gpu_fd nor
     /// drm_card is a config error, but the wrapper degrades it to
-    /// mock like any other DRM failure. If Joel wants config
-    /// errors to hard-fail, this test flips to expect_err and the
+    /// mock like any other DRM failure. If config
+    /// errors are to hard-fail, this test flips to expect_err and the
     /// wrapper learns to distinguish.
     #[test]
     fn drm_without_card_or_fd_also_falls_back_to_mock_scanout() {

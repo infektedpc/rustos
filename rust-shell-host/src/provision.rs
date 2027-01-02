@@ -79,7 +79,7 @@ pub fn services_config_toml(token_sha256: &str) -> String {
          # file (0600) and rotates every power-on. Do not bake\n\
          # a copy of this file into an image.\n\
          [[identities]]\n\
-         name = \"erin\"\n\
+         name = \"operator\"\n\
          kind = \"human\"\n\
          token_sha256 = \"{token_sha256}\"\n\
          grants = [{grants}]\n"
@@ -163,7 +163,7 @@ mod tests {
         // sha256("test"), the FIPS vector; token itself absent.
         assert!(config.contains("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"));
         assert!(!config.contains("\"test\""));
-        assert!(config.contains("erin"));
+        assert!(config.contains("operator"));
         assert!(config.contains("process:run"));
         let token = std::fs::read_to_string(&paths.token_file).unwrap();
         assert_eq!(token.trim(), "test");

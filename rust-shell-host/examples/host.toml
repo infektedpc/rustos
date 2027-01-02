@@ -21,10 +21,10 @@ ppm_out = "/tmp/rust-shell-host-presented.ppm"
 # spawn_runtime, serve mode waits for a runtime to connect.
 spawn_runtime = true
 services_socket = "/tmp/rust-services.sock"
-runtime_bin = "/home/erin/workspace/tok-ui/runtime/runtime"
-shell_dir = "/home/erin/workspace/tok-ui/runtime/shell"
-prelude = "/home/erin/workspace/tok-ui/runtime/prelude.js"
+runtime_bin = "/home/operator/workspace/tok-ui/runtime/runtime"
+shell_dir = "/home/operator/workspace/tok-ui/runtime/shell"
+prelude = "/home/operator/workspace/tok-ui/runtime/prelude.js"
 agent_socket = "/tmp/rust-shell-host-agent.sock"
-roots = ["/home/erin"]
+roots = ["/home/operator"]
 token_env = "TOK_UI_TOKEN"
 # token_file = "/run/shell-host-token"   # per-boot provisioned

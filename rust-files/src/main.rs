@@ -18,6 +18,9 @@ use std::path::PathBuf;
 
 use rust_files::{run, FilesOptions};
 
+/// Print the file-manager command line to stderr and exit 2.
+/// Headless: the file-manager window itself is drawn by
+/// `rust_files::run`.
 fn usage() -> ! {
     eprintln!(
         "usage: rust-files [--socket <wayland-socket>] [--width <px>] [--height <px>] [start-dir]"
@@ -25,6 +28,8 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+/// Parse file-manager flags and start directory, then run the
+/// file-manager UI until Esc or disconnect.
 fn main() {
     let mut opts = FilesOptions::default();
     let mut start_dir: Option<PathBuf> = None;

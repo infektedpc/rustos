@@ -828,7 +828,7 @@ impl Browser {
     /// false (with a status note) when nothing is checked.
     /// Items are listed in listing order; non-empty real
     /// directories carry their refusal up front so the
-    /// confirmation can say so before Joel commits.
+    /// confirmation can say so before the operator commits.
     pub fn begin_delete(&mut self) -> bool {
         if self.checked.is_empty() {
             self.set_status("NOTHING SELECTED TO DELETE");
@@ -864,7 +864,7 @@ impl Browser {
     }
 
     /// Cancel the pending deletion. Nothing is deleted and
-    /// the checked set is kept, so Joel can adjust it.
+    /// the checked set is kept, so the operator can adjust it.
     pub fn cancel_delete(&mut self) {
         if self.pending_delete.take().is_some() {
             self.set_status("DELETE CANCELLED");
@@ -1021,7 +1021,7 @@ impl Browser {
     /// its own subdirectory, a vanished source, an
     /// uncopyable type. Cut-pasting into the directory the
     /// items were cut from is refused whole, clipboard kept,
-    /// so Joel can navigate elsewhere and paste there.
+    /// so the operator can navigate elsewhere and paste there.
     /// Afterwards the listing refreshes, checks clear, and
     /// the first pasted item is selected. Copy keeps the
     /// clipboard (paste again elsewhere); cut clears the

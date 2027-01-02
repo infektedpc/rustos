@@ -115,8 +115,8 @@ relative/absolute motion -> clamped pointer, BTN_LEFT ->
 down/up. Keyboard/mouse enumeration order does not matter.
 The NDJSON input socket remains for synthetic/agent input.
 Present ends with a dirty-fb flush — without it virtio-gpu
-shows the initial black scanout forever (proven on Joel's
-box 2026-12-18 in rust-compositor).
+shows the initial black scanout forever (proven on the
+development workstation 2026-12-18 in rust-compositor).
 
 ## Token and roots
 
@@ -131,7 +131,7 @@ are passed (repeated `--root`).
 Per-boot provisioning (`rust-shell-host provision`, one-shot
 rust-init service, `restart = "Never"`): generates a 32-byte
 random token from /dev/urandom, writes the rust-services
-config to /run holding ONLY its SHA-256 (identity `erin`,
+config to /run holding ONLY its SHA-256 (identity `operator`,
 kind human, desktop grant set) and the token to a 0600 file
 in /run. No token is baked into the image, none is printed,
 tokens rotate every power-on, and no agent identity is
@@ -181,10 +181,10 @@ host.toml`, `usr/share/tok-ui/{shell,demo,prelude.js}`.
 assembles the skeleton + components; `rust-initramfs check`
 warns by name for each missing desktop binary.
 
-### On-box checklist (Erin/Joel, QEMU) — after the runtime
+### On-box checklist (QEMU) — after the runtime
 ### riscv64-linux build exists
 
-1. Pull rustos; static musl riscv64 builds on Joel's box:
+1. Pull rustos; static musl riscv64 builds on the development workstation:
    rust-init, rust-seat, initctl, rust-services,
    rust-shell-host (+ BusyBox as before).
 2. Build tok-ui-runtime for riscv64-linux (blocked on tokc

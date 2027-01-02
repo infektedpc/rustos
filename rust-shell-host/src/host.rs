@@ -860,7 +860,7 @@ mod tests {
         let mut config = HostConfig {
             runtime_bin: Some(PathBuf::from("/bin/runtime")),
             shell_dir: Some(PathBuf::from("/shell")),
-            roots: vec![PathBuf::from("/home/erin"), PathBuf::from("/media")],
+            roots: vec![PathBuf::from("/home/operator"), PathBuf::from("/media")],
             token_env: Some("TOK".to_string()),
             ..HostConfig::default()
         };
@@ -869,7 +869,7 @@ mod tests {
         assert!(!args.iter().any(|arg| arg.contains("super-secret-token")));
         assert!(args.windows(2).any(|w| w == ["--token-fd", "3"]));
         // Only the first root is passed today.
-        assert!(args.iter().any(|arg| arg == "/home/erin"));
+        assert!(args.iter().any(|arg| arg == "/home/operator"));
         assert!(!args.iter().any(|arg| arg == "/media"));
         config.token_env = None;
         std::env::remove_var("TOK");

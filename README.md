@@ -1,5 +1,12 @@
 # RustOS
 
+An AI-agentic desktop operating system in Rust: Linux session stack
+and bare-metal kernel.
+
+[![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue.svg)](LICENSE)
+
+## Overview
+
 RustOS is a fusion of Rust and Linux, headed toward an **AI agentic
 OS**: a desktop built from web components, hooked into a hardware
 services layer, where human and agent work in the same session
@@ -12,43 +19,32 @@ There are **two targets sharing a name**, and they stay separate:
 1. **The Linux session stack** (`rust-*` crates) — userspace on a
    Linux kernel: PID 1, seat, compositor, launcher/terminal, hardware
    services, and the tok-ui desktop host. This is the part that boots
-   to a GUI today (see *Running it*).
+   to a GUI today (see *Usage / quick start*).
 2. **The bare-metal kernel** (`rustos-*` crates) — a from-scratch
    no_std kernel for RISC-V 64 (OpenSBI S-mode; x86_64 second build)
    with its own scheduler, memory, drivers, filesystem, and userspace.
    Linux assumptions (syscalls, DRM, namespaces) do not leak into it.
 
-## Linux session stack
+## Features
 
-| Crate | What it is |
-|---|---|
-| `rust-init` | PID 1 supervisor + seat daemon (`rust-seat`) + `initctl`. TOML service manifests, dependency/readiness ordering, restart policies (including one-shot `Never`), devpts/proc/sys/dev mounts, capability fd-passing from the seat. |
-| `rust-compositor` | Wayland compositor on DRM/KMS. wgpu backend when a GPU stack exists in the guest, automatic `drm+cpu` software fallback (CPU rasterizer + dumb-buffer scanout) when it doesn't. |
-| `rust-shell` | Launcher window: lists supervisor services, Up/Down + Enter to launch, Esc quits. |
-| `rust-terminal` | Terminal window running `/bin/sh` in a PTY (devpts), scrollback search, mixed-case font. |
-| `rust-files` | File manager window. |
-| `rust-initramfs` | Builds/checks/lists the `newc` cpio initramfs the stack boots from; rootfs skeleton + BusyBox fetch scripts. |
-| `rust-services` | Hardware services + principal registry: capability-gated files/processes/system/seat over NDJSON, identities with expiry/revoke, approval-card grant flow, hash-chained audit log. See its README. |
-| `rust-shell-host` | Host for the tok-ui desktop: frame intake, cursor compositing, DRM scanout, evdev input translation, per-boot token provisioning, runtime spawn/respawn. See its README. |
+- Linux session stack: PID 1 supervisor, seat daemon, Wayland
+  compositor (wgpu with software fallback), launcher, terminal,
+  and file manager windows.
+- Capability-gated hardware services: principal registry, approval
+  cards for grant requests, hash-chained audit log.
+- tok-ui desktop host: frame intake, cursor compositing, DRM
+  scanout, evdev input translation, per-boot token provisioning.
+- Bare-metal no_std kernel for RISC-V 64 (x86_64 second build):
+  scheduler, memory, drivers, filesystem, IPC, and userspace
+  shell, compositor, terminal, and coreutils.
+- Build tooling: image builder, installer, QEMU runner, toolchain
+  checker, and initramfs builder/validator.
 
-## Bare-metal kernel tree
+## Status
 
-- `rustos-kernel` — the kernel; `rustos-build` — build orchestrator
-  (`rustos-build test`, `rustos-build build`, `rustos-build build --arch all`)
-- `rustos-hal`, `rustos-scheduler`, `rustos-memory`, `rustos-drivers`,
-  `rustos-storage`, `rustos-fs`, `rustos-net`, `rustos-ipc`,
-  `rustos-syscall`, `rustos-libc` — kernel-side crates
-- `rustos-sh`, `rustos-hello`, `rustos-coreutils`, `rustos-init`,
-  `rustos-compositor`, `rustos-gui`, `rustos-terminal`, `rustos-fb`,
-  `rustos-tty` — bare-metal userspace and desktop
-- `rustos-bootloader`, `rustos-image`, `rustos-installer`,
-  `rustos-runner`, `rustos-toolchain`, `rustos-users`, `rustos-power`,
-  `rustos-process`, `rustos-interrupts`, `rustos-netapps`,
-  `rustos-nic`, `rustos-nvme`, `rustos-usb` — the rest of the toolset
+State as of 2026-12-18.
 
-## State (2026-12-18)
-
-**Proven on hardware (Joel's box, QEMU):** the Linux session stack
+**Proven on hardware (the development workstation, QEMU):** the Linux session stack
 boots to a GUI. Kernel → `rust-init` PID 1 → seat (GPU + input) →
 compositor on the `drm+cpu` software backend (640×480) → Wayland →
 launcher painted with live service list and clock, keyboard
@@ -67,17 +63,47 @@ the tok-ui runtime has since landed in the Tok lane (tokc
 riscv64-linux target, tok-js interpreter mode on RISC-V, and
 `tok-ui/runtime/build-riscv.sh` producing a static `tok-ui-runtime`
 binary — all pushed 2026-12-18). What remains is the on-box proof:
-build that binary on Joel's box, pack it into the rootfs, and boot.
+build that binary on the development workstation, pack it into the rootfs, and boot.
 Until that photo exists, the launcher session below is the proven
 path.
 
-## Running it
+## Architecture
+
+### Linux session stack
+
+| Crate | What it is |
+|---|---|
+| `rust-init` | PID 1 supervisor + seat daemon (`rust-seat`) + `initctl`. TOML service manifests, dependency/readiness ordering, restart policies (including one-shot `Never`), devpts/proc/sys/dev mounts, capability fd-passing from the seat. |
+| `rust-compositor` | Wayland compositor on DRM/KMS. wgpu backend when a GPU stack exists in the guest, automatic `drm+cpu` software fallback (CPU rasterizer + dumb-buffer scanout) when it doesn't. |
+| `rust-shell` | Launcher window: lists supervisor services, Up/Down + Enter to launch, Esc quits. |
+| `rust-terminal` | Terminal window running `/bin/sh` in a PTY (devpts), scrollback search, mixed-case font. |
+| `rust-files` | File manager window. |
+| `rust-initramfs` | Builds/checks/lists the `newc` cpio initramfs the stack boots from; rootfs skeleton + BusyBox fetch scripts. |
+| `rust-services` | Hardware services + principal registry: capability-gated files/processes/system/seat over NDJSON, identities with expiry/revoke, approval-card grant flow, hash-chained audit log. See its README. |
+| `rust-shell-host` | Host for the tok-ui desktop: frame intake, cursor compositing, DRM scanout, evdev input translation, per-boot token provisioning, runtime spawn/respawn. See its README. |
+
+### Bare-metal kernel tree
+
+- `rustos-kernel` — the kernel; `rustos-build` — build orchestrator
+  (`rustos-build test`, `rustos-build build`, `rustos-build build --arch all`)
+- `rustos-hal`, `rustos-scheduler`, `rustos-memory`, `rustos-drivers`,
+  `rustos-storage`, `rustos-fs`, `rustos-net`, `rustos-ipc`,
+  `rustos-syscall`, `rustos-libc` — kernel-side crates
+- `rustos-sh`, `rustos-hello`, `rustos-coreutils`, `rustos-init`,
+  `rustos-compositor`, `rustos-gui`, `rustos-terminal`, `rustos-fb`,
+  `rustos-tty` — bare-metal userspace and desktop
+- `rustos-bootloader`, `rustos-image`, `rustos-installer`,
+  `rustos-runner`, `rustos-toolchain`, `rustos-users`, `rustos-power`,
+  `rustos-process`, `rustos-interrupts`, `rustos-netapps`,
+  `rustos-nic`, `rustos-nvme`, `rustos-usb` — the rest of the toolset
+
+## Usage / quick start
 
 There are two sessions you can boot, both from the same initramfs
 machinery:
 
 - **Launcher session** — compositor + launcher + terminal. This is
-  the proven path: it booted to a GUI in QEMU on Joel's box on
+  the proven path: it booted to a GUI in QEMU on the development workstation on
   2026-12-18. Start here.
 - **Desktop session** — the tok-ui mockup desktop (launcher, taskbar,
   terminal, files, draggable windows) hosted by `rust-shell-host`.
@@ -93,9 +119,9 @@ PID 1, and `rust-init` starts the session services from a TOML
 manifest. Nothing is installed anywhere; the whole system is the
 kernel image plus one `.cpio` file.
 
-Paths below are the real ones on Joel's box. If you are on another
-machine, substitute your kernel image, toolchain, and checkout
-paths — everything else is identical.
+Paths below use a reference home-directory layout. If you are on
+another machine, substitute your kernel image, toolchain, and
+checkout paths — everything else is identical.
 
 ### Prerequisites, and how to check each one
 
@@ -124,19 +150,19 @@ compiled into the kernel itself (`=y`, not `=m`):
 - `CONFIG_DRM_VIRTIO_GPU_KMS=y`
 - plus virtio-pci and virtio input support
 
-On Joel's box the kernel tree and image are:
+In the reference layout the kernel tree and image are:
 
 ```
-/media/infektedpc/1TB/Workspace/riscvlinux/linux/
-/media/infektedpc/1TB/Workspace/riscvlinux/linux/arch/riscv/boot/Image
+~/Workspace/riscvlinux/linux/
+~/Workspace/riscvlinux/linux/arch/riscv/boot/Image
 ```
 
 Check the image exists and the config symbols are built in:
 
 ```sh
-ls -la /media/infektedpc/1TB/Workspace/riscvlinux/linux/arch/riscv/boot/Image
+ls -la ~/Workspace/riscvlinux/linux/arch/riscv/boot/Image
 grep -E 'CONFIG_DRM=|CONFIG_DRM_VIRTIO_GPU=|CONFIG_DRM_VIRTIO_GPU_KMS=' \
-  /media/infektedpc/1TB/Workspace/riscvlinux/linux/.config
+  ~/Workspace/riscvlinux/linux/.config
 ```
 
 Success: the `Image` file listed (tens of MB), and all three
@@ -150,7 +176,7 @@ in works.
 **3. The riscv64 musl cross toolchain.**
 
 Guest binaries are built static against musl so the initramfs needs
-no dynamic loader. On Joel's box the toolchain lives at
+no dynamic loader. In the reference layout the toolchain lives at
 `/opt/riscv64-linux-musl-cross`. It is added to `PATH` in
 `~/.bashrc`, but a terminal opened before that line was added will
 not have it — this has bitten before. In the terminal you will
@@ -181,11 +207,11 @@ rustup target add riscv64gc-unknown-linux-musl
 
 ### Step 1: Get the code
 
-On Joel's box the checkout is
-`/media/infektedpc/1TB/Workspace/rustos`. Pull the latest:
+In the reference layout the checkout is
+`~/Workspace/rustos`. Pull the latest:
 
 ```sh
-cd /media/infektedpc/1TB/Workspace/rustos
+cd ~/Workspace/rustos
 git pull
 git log --oneline -1
 ```
@@ -206,7 +232,7 @@ four with one loop:
 
 ```sh
 export PATH=/opt/riscv64-linux-musl-cross/bin:$PATH
-cd /media/infektedpc/1TB/Workspace/rustos
+cd ~/Workspace/rustos
 for c in rust-init rust-compositor rust-shell rust-terminal; do echo "== $c"; (cd $c && CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER=riscv64-linux-musl-gcc RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target riscv64gc-unknown-linux-musl) || break; done; echo BUILD_DONE
 ```
 
@@ -338,7 +364,7 @@ minutes, no recompiling.
 ### Step 5: Boot
 
 ```sh
-qemu-system-riscv64 -machine virt -m 512M -kernel /media/infektedpc/1TB/Workspace/riscvlinux/linux/arch/riscv/boot/Image -initrd /tmp/initramfs.cpio -append "console=ttyS0" -device virtio-gpu-pci -device virtio-keyboard-pci -device virtio-mouse-pci -display gtk -serial stdio
+qemu-system-riscv64 -machine virt -m 512M -kernel ~/Workspace/riscvlinux/linux/arch/riscv/boot/Image -initrd /tmp/initramfs.cpio -append "console=ttyS0" -device virtio-gpu-pci -device virtio-keyboard-pci -device virtio-mouse-pci -display gtk -serial stdio
 ```
 
 In plain words: a RISC-V `virt` machine with 512 MB, the kernel
@@ -439,7 +465,7 @@ approval cards for agent grant requests — hosted by
 Honest state: this session is **wired and sandbox-proven**
 (assembled rootfs, provision → services → host spawns the real
 runtime → click Terminal → PTY `echo`, at 960×640 and 640×480),
-but it has **not yet booted on Joel's box**. The riscv64-linux
+but it has **not yet booted on the development workstation**. The riscv64-linux
 runtime build it was waiting on has landed in the Tok lane
 (pushed 2026-12-18), so this section is ready to follow as
 written — building the runtime on the box and booting it is the
@@ -488,7 +514,7 @@ Build the two extra Rust crates alongside the launcher set:
 
 ```sh
 export PATH=/opt/riscv64-linux-musl-cross/bin:$PATH
-cd /media/infektedpc/1TB/Workspace/rustos
+cd ~/Workspace/rustos
 for c in rust-init rust-services rust-shell-host; do echo "== $c"; (cd $c && CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER=riscv64-linux-musl-gcc RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target riscv64gc-unknown-linux-musl) || break; done; echo BUILD_DONE
 ```
 
@@ -581,7 +607,7 @@ Same QEMU command as the launcher session, except give the guest
 plus the tokui library's 64 MiB arena up front (621,293,568 bytes
 total), which a 512M guest refuses — on-box 2026-12-18 that showed
 as `__vm_enough_memory: tok-ui-runtime ... not enough memory` and
-a SIGSEGV respawn loop. Erin chose 2026-12-19 to keep the 512 MiB
+a SIGSEGV respawn loop. The project decision of 2026-12-19 was to keep the 512 MiB
 arena and boot with 2G rather than shrink the arena. The
 desktop success lines in the serial log, in order:
 
@@ -692,7 +718,7 @@ riscv64 build. Note the checker accepts both plain static and
 static-pie binaries — musl's default PIE output is fine.
 
 **A file you were sent is not on this box.** Downloads from chat
-land on the device running the chat (Erin's iPad), not on Joel's
+land on the device running the chat (a tablet), not on the operator's
 box. Verify arrival with `ls` before building on a file; prefer
 pulling from git or patching in place over transferred files.
 
@@ -722,9 +748,30 @@ binaries actually in `/tmp/rustos-rootfs/bin/`.
   tok-ui runtime binary landing from the Tok lane; until then the
   launcher session is the bootable GUI.
 
-## License
+## Development
 
-GPL-3.0-or-later. See `LICENSE`. Every crate in this tree
-carries `license = "GPL-3.0-or-later"` in its `Cargo.toml`;
-vendored third-party code under `rustos-bootloader/vendor/`
-keeps its own upstream licenses.
+Build and test from the tree root with the orchestrator:
+
+```sh
+cargo run --manifest-path rustos-build/Cargo.toml -- test
+cargo run --manifest-path rustos-build/Cargo.toml -- build --arch all
+```
+
+`test` runs each crate's host test suite and reports per-crate
+results; `build --arch all` builds the x86_64 and riscv64 images.
+Individual crates also build and test with plain `cargo test` in
+their directories. The bare-metal kernel is no_std and builds for
+`riscv64gc-unknown-none-elf` (primary) and `x86_64-unknown-none`.
+
+## Documentation
+
+- Per-crate `README.md` files document each component's contract.
+- [Style guide](docs/STYLE.md) — the design, documentation, and
+  coding style this project follows.
+
+## Licence
+
+SPDX-License-Identifier: GPL-3.0-or-later. See [LICENSE](LICENSE).
+Every crate in this tree carries `license = "GPL-3.0-or-later"` in
+its `Cargo.toml`; vendored third-party code under
+`rustos-bootloader/vendor/` keeps its own upstream licences.

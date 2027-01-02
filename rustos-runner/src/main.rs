@@ -1,6 +1,14 @@
+//! `rustos-run` — run a RustOS image under QEMU.
+//!
+//! Headless test tool: QEMU provides the display and serial
+//! console; this binary checks the boot marker and reports.
+
 use rustos_runner::{check_qemu, parse_run_args, run_image};
 use std::process::ExitCode;
 
+/// Return the runner's help text.
+/// Headless tool; it boots images under QEMU so the UI can be
+/// exercised.
 fn usage() -> &'static str {
     "rustos-run — run a RustOS image under QEMU\n\n\
      USAGE:\n  \
@@ -17,6 +25,9 @@ fn usage() -> &'static str {
      booted from in place. Install with: sudo apt install ovmf\n"
 }
 
+/// Dispatch `check` (QEMU present?) and `run` (boot an image, watch
+/// for the marker).
+/// Headless; QEMU provides the display.
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {

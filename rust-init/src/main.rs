@@ -109,6 +109,10 @@ fn parse_args() -> (Option<String>, bool, Option<String>, Option<String>) {
     (manifest_path, no_mount, socket_path, seat_socket_path)
 }
 
+/// PID 1 entry: mount virtual filesystems, load the service manifest,
+/// spawn and supervise the session services (seat, compositor,
+/// launcher), and serve the initctl socket.
+/// Headless itself; it starts every UI process.
 fn main() {
     println!("[init] Booting Rust RISC-V PID 1...");
 

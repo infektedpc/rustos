@@ -9,6 +9,8 @@ use rustos_build::{
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+/// Return the orchestrator's help text.
+/// Headless build tool for the whole tree, UI crates included.
 fn usage() -> &'static str {
     "rustos-build — RustOS orchestrator\n\n\
      USAGE:\n  \
@@ -54,12 +56,17 @@ fn usage() -> &'static str {
      `rustos-build run --ovmf` to boot it under QEMU via rustos-run.\n"
 }
 
+/// Return the value following `name` in `args`, if present.
+/// Headless argument helper.
 fn flag(args: &[String], name: &str) -> Option<String> {
     args.windows(2)
         .find(|w| w[0] == name)
         .map(|w| w[1].clone())
 }
 
+/// Resolve the tree root: the parent when run from `rustos-build/`
+/// itself, else the current directory.
+/// Headless.
 fn default_root() -> PathBuf {
     // <root>/rustos-build/src/main.rs -> root is two levels up from CWD
     // when run from the repo; fall back to the parent of the current dir.
@@ -72,6 +79,8 @@ fn default_root() -> PathBuf {
     }
 }
 
+/// Find a discovered repository by name.
+/// Headless lookup used by the build/test flows.
 fn repo<'a>(repos: &'a [rustos_build::RepoInfo], name: &str) -> Option<&'a rustos_build::RepoInfo> {
     repos.iter().find(|r| r.name == name)
 }
@@ -115,6 +124,9 @@ fn build_riscv_programs(repos: &[rustos_build::RepoInfo], results: &mut Vec<Repo
     }
 }
 
+/// Run every crate's host test suite under `root` and report
+/// per-crate results.
+/// Headless gate; covers the UI crates' logic.
 fn do_test(root: &Path) -> (Vec<RepoResult>, bool) {
     let repos = discover_repos(root);
     let mut results = Vec::new();
@@ -311,6 +323,8 @@ fn build_riscv_disk(root: &Path) -> RepoResult {
     }
 }
 
+/// Build the bootable disk image (kernel plus rustfs) under `root`.
+/// Headless; the image is what boots into the UI.
 fn do_image(root: &Path, kernel_arg: Option<&str>, size_mb: u64) -> RepoResult {
     let repos = discover_repos(root);
     // Resolve the kernel: explicit --kernel, else a built kernel binary.
@@ -472,6 +486,9 @@ fn do_image(root: &Path, kernel_arg: Option<&str>, size_mb: u64) -> RepoResult {
     }
 }
 
+/// Dispatch test/build/image/run/clean for the tree and print the
+/// summary.
+/// Headless orchestrator; no UI surface of its own.
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {

@@ -40,7 +40,7 @@ impl Color {
     }
 }
 
-/// Pluto's palette, per Joel 2026-11-30.
+/// Pluto's palette, per the project palette decision of 2026-11-30.
 pub mod palette {
     use super::Color;
 

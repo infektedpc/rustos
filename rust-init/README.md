@@ -1,8 +1,8 @@
 # rust-init — RustOS Linux PID 1 prototype
 
 A minimal, capability-passing service supervisor for a Linux kernel:
-the first concrete piece of the RustOS Linux-compat direction (Joel,
-2026-12-08: RustOS is the Linux-compatible one of the two Rust OSes).
+the first concrete piece of the RustOS Linux-compat direction
+(2026-12-08: RustOS is the Linux-compatible one of the two Rust OSes).
 Built from Part 3(a) of the design spec in
 `~/workspace/goals/rustos-operating-system-build/LINUX_COMPAT_DESIGN.md`.
 
@@ -370,7 +370,7 @@ RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target riscv64
 ```
 
 The `RUSTFLAGS` line is load-bearing, not optional: without it
-the musl build came out **dynamically linked** on Joel's box
+the musl build came out **dynamically linked** on the development workstation
 (`file` showed `dynamically linked, interpreter
 /lib/ld-musl-riscv64.so.1`), and the kernel could not exec it as
 `/init` (`Failed to execute /init (error -2)`) because the

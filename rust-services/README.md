@@ -54,7 +54,7 @@ Four kinds, one registry (AGENTIC.md §3.1):
 
 | Kind | Principal | Holds |
 |---|---|---|
-| `human` | `erin@seat0` | broad grants, approval authority |
+| `human` | `operator@seat0` | broad grants, approval authority |
 | `component` | `component:terminal` | its manifest grants (manifests later; session scope until then) |
 | `agent` | `agent:hello-nurse` | granted scopes + expiry |
 | `task` | `task:keep-risky-green` | attenuated subset + budget (task objects later; `#n` instance suffix arrives with them) |
@@ -66,20 +66,20 @@ order, with no expiry:
 
 ```toml
 [[identities]]
-name = "erin"
+name = "operator"
 kind = "human"
 # Preferred: only the hash lives in config. Mint with
 # `rust-services hash-token` (token on stdin, never argv).
 token_sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 grants = ["agent:approve", "audit:read:all", "system:read",
-          "files:read:/home/erin", "files:write:/home/erin",
+          "files:read:/home/operator", "files:write:/home/operator",
           "process:list", "process:run", "seat:read"]
 
 [[identities]]
 name = "hello-nurse"
 kind = "agent"
 token = "another-long-random-token"
-grants = ["system:read", "files:read:/home/erin",
+grants = ["system:read", "files:read:/home/operator",
           "process:run", "audit:read", "shell:act:terminal"]
 expires_at = 1799999999   # optional, Unix seconds
 
@@ -145,9 +145,9 @@ this daemon owns the protocol, the gate, and the record.
 ```
 agent ── grant.request {grants, reason, ttl_secs?} ──▶ daemon
 agent ◀── {request_id, status:"pending"} (immediate) ──
-erin  ◀── event grant.requested {request_id, principal,
+operator  ◀── event grant.requested {request_id, principal,
           grants, reason, ttl_secs, requested_at, deadline}
-erin  ── grant.decide {request_id, decision, grants?, ttl_secs?}
+operator  ── grant.decide {request_id, decision, grants?, ttl_secs?}
 agent ◀── event grant.decided {request_id, decision,
           grants, expires_at, uses_left}
 ```
@@ -273,8 +273,8 @@ closes. Every hello outcome is audit-logged.
 ### Requests and replies
 
 ```json
-{"v":1,"id":7,"type":"request","method":"files.list","params":{"path":"/home/erin"}}
-{"v":1,"id":7,"type":"reply","ok":true,"result":{"path":"/home/erin","entries":[...]}}
+{"v":1,"id":7,"type":"request","method":"files.list","params":{"path":"/home/operator"}}
+{"v":1,"id":7,"type":"reply","ok":true,"result":{"path":"/home/operator","entries":[...]}}
 {"v":1,"id":8,"type":"reply","ok":false,"error":{"code":"denied","message":"..."}}
 ```
 
@@ -443,7 +443,7 @@ One JSON object per line in the file, same shape in
 ```json
 {"seq":413,"ts":"2026-12-16T23:52:03+00:00",
  "principal":"agent:hello-nurse","act":"services",
- "method":"files.write","path":"/home/erin/notes.txt",
+ "method":"files.write","path":"/home/operator/notes.txt",
  "data_bytes":128,"result":"denied","code":"denied",
  "prev_hash":"…","hash":"…"}
 ```

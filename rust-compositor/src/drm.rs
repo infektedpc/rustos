@@ -3,7 +3,7 @@
 //! The `drm` crate (0.14) is pure Rust bindings — no libdrm at
 //! link time — so this compiles on the build host even though
 //! libdrm-dev is not installed. Nothing here runs on this VM
-//! (there is no DRM node); it runs on Joel's box and in the QEMU
+//! (there is no DRM node); it runs on the development workstation and in the QEMU
 //! guest, where virtio-gpu presents a DRM card.
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};

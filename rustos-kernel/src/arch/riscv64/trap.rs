@@ -523,7 +523,7 @@ fn handle_timer() {
 /// boot hart was 3), so every external interrupt declined, the
 /// PLIC re-asserted the same line forever, and the log flooded
 /// with hundreds of "unexpected, PLIC is boot-hart only" lines
-/// until Joel Ctrl-C'd out. There is no decline anymore: a hart
+/// until the operator interrupted it with Ctrl-C. There is no decline anymore: a hart
 /// only takes an external interrupt when its own context has an
 /// enabled IRQ, so the hart that trapped is by construction the
 /// hart whose context fired — claiming from it is always right,

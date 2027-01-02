@@ -371,8 +371,8 @@ mod tests {
     fn parse_grants() {
         assert_eq!(Grant::parse("system:read").unwrap(), Grant::SystemRead);
         assert_eq!(
-            Grant::parse("files:read:/home/erin").unwrap(),
-            Grant::FilesRead(PathBuf::from("/home/erin"))
+            Grant::parse("files:read:/home/operator").unwrap(),
+            Grant::FilesRead(PathBuf::from("/home/operator"))
         );
         assert_eq!(
             Grant::parse("files:write:/").unwrap(),
@@ -426,7 +426,7 @@ mod tests {
     fn grant_strings_round_trip() {
         for text in [
             "system:read",
-            "files:read:/home/erin",
+            "files:read:/home/operator",
             "files:write:/tmp",
             "process:list",
             "process:run",

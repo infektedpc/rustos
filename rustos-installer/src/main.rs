@@ -48,6 +48,8 @@ USAGE:
       kernel in the ESP, packages in a rustfs image (RUSTFS.IMG).
 ";
 
+/// Print `msg` as an error and return exit code 1.
+/// Headless CLI helper.
 fn fail(msg: &str) -> ExitCode {
     eprintln!("error: {}", msg);
     ExitCode::from(1)
@@ -77,6 +79,8 @@ fn parse_flags(args: &[String]) -> (Vec<String>, Vec<(String, Option<String>)>) 
     (positional, flags)
 }
 
+/// Return the value of flag `key`, if it was given one.
+/// Headless argument helper.
 fn flag<'a>(flags: &'a [(String, Option<String>)], key: &str) -> Option<&'a str> {
     flags
         .iter()
@@ -84,10 +88,15 @@ fn flag<'a>(flags: &'a [(String, Option<String>)], key: &str) -> Option<&'a str>
         .and_then(|(_, v)| v.as_deref())
 }
 
+/// Report whether flag `key` was given at all.
+/// Headless argument helper.
 fn has_flag(flags: &[(String, Option<String>)], key: &str) -> bool {
     flags.iter().any(|(k, _)| k == key)
 }
 
+/// Dispatch the package subcommands
+/// (pack/verify/unpack/index/install/remove/upgrade/list/install-system).
+/// Headless CLI; installed packages surface in the launcher.
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
@@ -115,6 +124,9 @@ fn main() -> ExitCode {
     }
 }
 
+/// `pack <src-dir> <out.rpk>`: build a package archive from a
+/// directory.
+/// Headless.
 fn cmd_pack(args: &[String]) -> ExitCode {
     if args.len() != 2 {
         return fail("usage: rustos-installer pack <src-dir> <out.rpk>");
@@ -131,6 +143,9 @@ fn cmd_pack(args: &[String]) -> ExitCode {
     }
 }
 
+/// `verify <pkg.rpk>`: check archive checksums/manifest and print the
+/// manifest.
+/// Headless.
 fn cmd_verify(args: &[String]) -> ExitCode {
     if args.len() != 1 {
         return fail("usage: rustos-installer verify <pkg.rpk>");
@@ -145,6 +160,8 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     }
 }
 
+/// `unpack <pkg.rpk> <out-dir>`: extract a package archive.
+/// Headless.
 fn cmd_unpack(args: &[String]) -> ExitCode {
     if args.len() != 2 {
         return fail("usage: rustos-installer unpack <pkg.rpk> <dest-dir>");
@@ -158,6 +175,8 @@ fn cmd_unpack(args: &[String]) -> ExitCode {
     }
 }
 
+/// `index-add`: add a package entry to the package index.
+/// Headless.
 fn cmd_index_add(args: &[String]) -> ExitCode {
     let (pos, flags) = parse_flags(args);
     if pos.len() != 2 {
@@ -207,6 +226,8 @@ fn cmd_index_add(args: &[String]) -> ExitCode {
     }
 }
 
+/// `index-list`: list the entries in the package index.
+/// Headless.
 fn cmd_index_list(args: &[String]) -> ExitCode {
     if args.len() != 1 {
         return fail("usage: rustos-installer index-list <index>");
@@ -232,6 +253,8 @@ fn cmd_index_list(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `index-remove`: remove entries from the package index and save it.
+/// Headless.
 fn cmd_index_remove(args: &[String]) -> ExitCode {
     if args.len() < 2 || args.len() > 3 {
         return fail("usage: rustos-installer index-remove <index> <name> [version]");
@@ -262,6 +285,9 @@ fn cmd_index_remove(args: &[String]) -> ExitCode {
     }
 }
 
+/// Load the package index and resolve the `--pkgs`/`--root` paths
+/// shared by install-side subcommands.
+/// Headless.
 fn load_index_and_root(args: &[String]) -> Result<(PackageIndex, PathBuf, PathBuf), String> {
     let (_pos, flags) = parse_flags(args);
     let index_path = flag(&flags, "index")
@@ -272,6 +298,8 @@ fn load_index_and_root(args: &[String]) -> Result<(PackageIndex, PathBuf, PathBu
     Ok((index, PathBuf::from(pkgs), PathBuf::from(root)))
 }
 
+/// `install`: install a package from the index into the root.
+/// Headless; the app then appears in the launcher.
 fn cmd_install(args: &[String]) -> ExitCode {
     let (pos, flags) = parse_flags(args);
     let (index, pkg_dir, root) = match load_index_and_root(args) {
@@ -305,6 +333,8 @@ fn cmd_install(args: &[String]) -> ExitCode {
     }
 }
 
+/// `remove`: remove an installed package from the root.
+/// Headless.
 fn cmd_remove(args: &[String]) -> ExitCode {
     let (pos, flags) = parse_flags(args);
     let root = match flag(&flags, "root") {
@@ -323,6 +353,8 @@ fn cmd_remove(args: &[String]) -> ExitCode {
     }
 }
 
+/// `upgrade`: upgrade an installed package to the indexed version.
+/// Headless.
 fn cmd_upgrade(args: &[String]) -> ExitCode {
     let (pos, _flags) = parse_flags(args);
     let (index, pkg_dir, root) = match load_index_and_root(args) {
@@ -341,6 +373,8 @@ fn cmd_upgrade(args: &[String]) -> ExitCode {
     }
 }
 
+/// `list`: list packages installed in the root.
+/// Headless.
 fn cmd_list(args: &[String]) -> ExitCode {
     let (pos, flags) = parse_flags(args);
     let root = match flag(&flags, "root") {
@@ -365,6 +399,9 @@ fn cmd_list(args: &[String]) -> ExitCode {
     }
 }
 
+/// `install-system`: lay a complete system (partition scheme, kernel,
+/// packages) onto a disk image.
+/// Headless; the image boots into the UI.
 fn cmd_install_system(args: &[String]) -> ExitCode {
     let (_pos, flags) = parse_flags(args);
     let kernel = match flag(&flags, "kernel") {

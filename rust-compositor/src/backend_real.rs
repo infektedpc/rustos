@@ -12,7 +12,7 @@
 //! Nothing here runs on this VM — there is no DRM node and no
 //! wgpu adapter — but it must compile, and `init` on a non-DRM fd
 //! fails cleanly (see the test) instead of panicking. On a real
-//! card (Joel's box, virtio-gpu in the QEMU guest) `init` modesets
+//! card (the development workstation, virtio-gpu in the QEMU guest) `init` modesets
 //! to the preferred mode and the first `present` puts the frame on
 //! the screen. The adapter request uses `force_fallback_adapter`:
 //! in the guest the only Vulkan device is lavapipe (software), and

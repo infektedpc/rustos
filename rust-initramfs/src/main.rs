@@ -36,6 +36,8 @@ The archive is uncompressed newc cpio (the kernel accepts it
 via -initrd as-is). See rust-initramfs/README.md for the
 rootfs layout and how to get a static BusyBox.";
 
+/// Print rootfs validation warnings then errors to stderr.
+/// Headless build tool.
 fn print_validation(errors: &[String], warnings: &[String]) {
     for warning in warnings {
         eprintln!("warning: {warning}");
@@ -45,10 +47,14 @@ fn print_validation(errors: &[String], warnings: &[String]) {
     }
 }
 
+/// Return the value following `flag` in `args`, if present.
+/// Headless argument helper.
 fn opt_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+/// Validate the rootfs and pack it into a `newc` cpio initramfs.
+/// Headless; the archive carries the UI session binaries.
 fn run_build(rootfs: &Path, out: &Path) -> ExitCode {
     let validation = match validate_rootfs(rootfs) {
         Ok(v) => v,
@@ -86,6 +92,8 @@ fn run_build(rootfs: &Path, out: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Validate a rootfs directory without packing it.
+/// Headless.
 fn run_check_rootfs(rootfs: &Path) -> ExitCode {
     let validation = match validate_rootfs(rootfs) {
         Ok(v) => v,
@@ -104,6 +112,8 @@ fn run_check_rootfs(rootfs: &Path) -> ExitCode {
     }
 }
 
+/// Validate a packed initramfs archive.
+/// Headless.
 fn run_check_archive(archive: &Path) -> ExitCode {
     let bytes = match fs::read(archive) {
         Ok(b) => b,
@@ -137,6 +147,8 @@ fn run_check_archive(archive: &Path) -> ExitCode {
     }
 }
 
+/// List the entries in a packed initramfs archive.
+/// Headless.
 fn run_list(archive: &Path) -> ExitCode {
     let bytes = match fs::read(archive) {
         Ok(b) => b,
@@ -187,6 +199,8 @@ fn run_list(archive: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Dispatch build/check/list for the initramfs.
+/// Headless; no UI surface.
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(command) = args.first().cloned() else {

@@ -1,15 +1,15 @@
 //! Periodic-print cadence (fix rounds 5–6): how often the riscv64
 //! kernel's recurring serial lines may print.
 //!
-//! Joel's complaint, verbatim in spirit: the output scrolls by so
+//! The on-box complaint, verbatim in spirit: the output scrolls by so
 //! fast nobody can see anything. The worker-flood fix (kernel
 //! `ae674cc`) capped each worker's `sched:` line at once per
 //! second — but with two workers on four harts that is still eight
 //! lines a second, plus the per-second `tick` line and the
 //! five-second uptime lines, and the shell's own output drowns
 //! between them. Round 5 (kernel `b9e2f40`) slowed every periodic
-//! source to once every 10 s — much calmer, but Joel's verdict
-//! on-box was that it never calms down: a line still appears
+//! source to once every 10 s — much calmer, but the on-box
+//! verdict was that it never calms down: a line still appears
 //! every second or so forever, staggered across sources. So
 //! round 6 changes the policy from "slow" to "once": every
 //! periodic source now prints exactly once, at ~1 s (the proof of

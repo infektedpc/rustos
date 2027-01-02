@@ -768,8 +768,8 @@ fn mid_session_expiry_denied_connection_stays_open() {
 #[test]
 fn revoke_flow_closes_connection_and_kills_processes() {
     let socket = start_daemon(
-        "[[identities]]\nname = \"erin\"\nkind = \"human\"\n\
-         token = \"erin-token\"\ngrants = [\"agent:approve\", \"audit:read:all\"]\n\
+        "[[identities]]\nname = \"operator\"\nkind = \"human\"\n\
+         token = \"operator-token\"\ngrants = [\"agent:approve\", \"audit:read:all\"]\n\
          [[identities]]\nname = \"hello-nurse\"\nkind = \"agent\"\n\
          token = \"agent-token\"\ngrants = [\"process:run\", \"system:read\"]\n",
     );
@@ -780,21 +780,21 @@ fn revoke_flow_closes_connection_and_kills_processes() {
     let pid = reply["result"]["pid"].as_u64().unwrap();
 
     // Non-admin cannot revoke or list the registry.
-    let reply = agent.request("identity.revoke", json!({"principal": "erin@seat0"}));
+    let reply = agent.request("identity.revoke", json!({"principal": "operator@seat0"}));
     assert_eq!(reply["error"]["code"], "denied");
     let reply = agent.request("identity.list", json!({}));
     assert_eq!(reply["error"]["code"], "denied");
 
-    let mut erin = Client::connect(&socket);
-    let hello = erin.hello("erin-token");
-    assert_eq!(hello["result"]["principal"], "erin@seat0");
+    let mut operator = Client::connect(&socket);
+    let hello = operator.hello("operator-token");
+    assert_eq!(hello["result"]["principal"], "operator@seat0");
     assert_eq!(hello["result"]["kind"], "human");
 
     // Registry shows both principals, agent connected, no tokens.
-    let reply = erin.request("identity.list", json!({}));
+    let reply = operator.request("identity.list", json!({}));
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(!reply.to_string().contains("agent-token"));
-    assert!(!reply.to_string().contains("erin-token"));
+    assert!(!reply.to_string().contains("operator-token"));
     let principals = reply["result"]["principals"].as_array().unwrap();
     assert_eq!(principals.len(), 2);
     let agent_entry = principals
@@ -805,9 +805,9 @@ fn revoke_flow_closes_connection_and_kills_processes() {
     assert_eq!(agent_entry["live_connections"], 1);
 
     // Unknown principal is not_found; then the real revoke.
-    let reply = erin.request("identity.revoke", json!({"principal": "agent:nobody"}));
+    let reply = operator.request("identity.revoke", json!({"principal": "agent:nobody"}));
     assert_eq!(reply["error"]["code"], "not_found");
-    let reply = erin.request("identity.revoke", json!({"principal": "agent:hello-nurse"}));
+    let reply = operator.request("identity.revoke", json!({"principal": "agent:hello-nurse"}));
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["result"]["revoked"], true);
     assert_eq!(reply["result"]["already_revoked"], false);
@@ -837,9 +837,9 @@ fn revoke_flow_closes_connection_and_kills_processes() {
 
     // Revoke is idempotent; registry shows the state; a fresh
     // hello with the revoked token is refused as revoked.
-    let reply = erin.request("identity.revoke", json!({"principal": "agent:hello-nurse"}));
+    let reply = operator.request("identity.revoke", json!({"principal": "agent:hello-nurse"}));
     assert_eq!(reply["result"]["already_revoked"], true);
-    let reply = erin.request("identity.list", json!({}));
+    let reply = operator.request("identity.list", json!({}));
     let agent_entry = reply["result"]["principals"]
         .as_array()
         .unwrap()
@@ -860,8 +860,8 @@ fn revoke_flow_closes_connection_and_kills_processes() {
 fn audit_redaction_split_and_chain() {
     let dir = temp_dir("audit");
     let config = format!(
-        "[[identities]]\nname = \"erin\"\nkind = \"human\"\n\
-         token = \"erin-token\"\ngrants = [\"agent:approve\", \"audit:read:all\"]\n\
+        "[[identities]]\nname = \"operator\"\nkind = \"human\"\n\
+         token = \"operator-token\"\ngrants = [\"agent:approve\", \"audit:read:all\"]\n\
          [[identities]]\nname = \"hello-nurse\"\nkind = \"agent\"\n\
          token = \"agent-token\"\n\
          grants = [\"files:read:{0}\", \"files:write:{0}\", \"audit:read\"]\n\
@@ -926,12 +926,12 @@ fn audit_redaction_split_and_chain() {
     assert!(!text.contains("TOPSECRET"));
     assert!(!text.contains(&rust_services::base64::encode(secret)));
     assert!(!text.contains("agent-token"));
-    assert!(!text.contains("erin-token"));
+    assert!(!text.contains("operator-token"));
 
     // audit:read:all = everyone's, hash chain verifies.
-    let mut erin = Client::connect(&socket);
-    assert_eq!(erin.hello("erin-token")["ok"], true);
-    let reply = erin.request("audit.list", json!({"limit": 100}));
+    let mut operator = Client::connect(&socket);
+    assert_eq!(operator.hello("operator-token")["ok"], true);
+    let reply = operator.request("audit.list", json!({"limit": 100}));
     assert_eq!(reply["ok"], true, "{reply}");
     let entries = reply["result"]["entries"].as_array().unwrap().clone();
     let principals: Vec<&str> = entries
@@ -940,7 +940,7 @@ fn audit_redaction_split_and_chain() {
         .collect();
     assert!(principals.contains(&"agent:hello-nurse"));
     assert!(principals.contains(&"component:terminal"));
-    assert!(principals.contains(&"erin@seat0"));
+    assert!(principals.contains(&"operator@seat0"));
     assert_eq!(reply["result"]["dropped"], 0);
     assert!(
         rust_services::verify_chain(&entries),
@@ -952,11 +952,11 @@ fn audit_redaction_split_and_chain() {
         .any(|e| e["method"] == "audit.list" && e["result"] == "denied"));
 
     // limit + since_seq windows.
-    let reply = erin.request("audit.list", json!({"limit": 2}));
+    let reply = operator.request("audit.list", json!({"limit": 2}));
     assert_eq!(reply["result"]["entries"].as_array().unwrap().len(), 2);
     let last_seq = entries.last().unwrap()["seq"].as_u64().unwrap();
-    let reply = erin.request("audit.list", json!({"limit": 100, "since_seq": last_seq}));
-    // Only entries after last_seq: erin's own audit.list calls
+    let reply = operator.request("audit.list", json!({"limit": 100, "since_seq": last_seq}));
+    // Only entries after last_seq: operator's own audit.list calls
     // since then. All must have seq > last_seq.
     for entry in reply["result"]["entries"].as_array().unwrap() {
         assert!(entry["seq"].as_u64().unwrap() > last_seq);
@@ -969,15 +969,15 @@ fn audit_file_is_append_only_ndjson() {
     let audit_path = dir.join("audit.ndjson");
     let socket = start_daemon_auth(Auth {
         config: Config::from_toml(
-            "[[identities]]\nname = \"erin\"\nkind = \"human\"\n\
-             token = \"erin-token\"\ngrants = [\"system:read\"]\n",
+            "[[identities]]\nname = \"operator\"\nkind = \"human\"\n\
+             token = \"operator-token\"\ngrants = [\"system:read\"]\n",
         )
         .unwrap(),
         audit_log: Some(audit_path.clone()),
         ..Auth::default()
     });
     let mut client = Client::connect(&socket);
-    assert_eq!(client.hello("erin-token")["ok"], true);
+    assert_eq!(client.hello("operator-token")["ok"], true);
     assert_eq!(client.request("system.info", json!({}))["ok"], true);
     let reply = client.request("process.run", json!({"argv": ["/bin/true"]}));
     assert_eq!(reply["error"]["code"], "denied");
@@ -990,14 +990,14 @@ fn audit_file_is_append_only_ndjson() {
         .collect();
     assert_eq!(entries.len(), 3, "{text}");
     assert_eq!(entries[0]["method"], "hello");
-    assert_eq!(entries[0]["principal"], "erin@seat0");
+    assert_eq!(entries[0]["principal"], "operator@seat0");
     assert_eq!(entries[1]["method"], "system.info");
     assert_eq!(entries[1]["result"], "ok");
     assert_eq!(entries[2]["method"], "process.run");
     assert_eq!(entries[2]["result"], "denied");
     assert_eq!(entries[2]["argv"], json!(["/bin/true"]));
     assert!(rust_services::verify_chain(&entries));
-    assert!(!text.contains("erin-token"));
+    assert!(!text.contains("operator-token"));
 }
 
 #[test]
@@ -1124,23 +1124,23 @@ fn describe_covers_all_methods_and_vocabulary() {
 
 // --- Stage A2: approval flow, hashed tokens, persistence ---
 
-const APPROVAL_CONFIG: &str = "[[identities]]\nname = \"erin\"\nkind = \"human\"\n\
-    token = \"erin-token\"\ngrants = [\"agent:approve\", \"audit:read:all\", \"system:read\"]\n\
+const APPROVAL_CONFIG: &str = "[[identities]]\nname = \"operator\"\nkind = \"human\"\n\
+    token = \"operator-token\"\ngrants = [\"agent:approve\", \"audit:read:all\", \"system:read\"]\n\
     [[identities]]\nname = \"hello-nurse\"\nkind = \"agent\"\n\
     token = \"agent-token\"\ngrants = [\"audit:read\"]\n";
 
 fn approval_clients(socket: &PathBuf) -> (Client, Client) {
-    let mut erin = Client::connect(socket);
-    assert_eq!(erin.hello("erin-token")["ok"], true);
+    let mut operator = Client::connect(socket);
+    assert_eq!(operator.hello("operator-token")["ok"], true);
     let mut agent = Client::connect(socket);
     assert_eq!(agent.hello("agent-token")["ok"], true);
-    (erin, agent)
+    (operator, agent)
 }
 
 #[test]
 fn approval_flow_narrowed_ttl_no_reconnect_then_expiry() {
     let socket = start_daemon(APPROVAL_CONFIG);
-    let (mut erin, mut agent) = approval_clients(&socket);
+    let (mut operator, mut agent) = approval_clients(&socket);
 
     // No grant yet: visible denial.
     let reply = agent.request("process.run", json!({"argv": ["/bin/true"]}));
@@ -1157,18 +1157,18 @@ fn approval_flow_narrowed_ttl_no_reconnect_then_expiry() {
     let request_id = reply["result"]["request_id"].as_str().unwrap().to_string();
 
     // Approver is pushed the card; pending lists it too.
-    let (event, _) = erin.wait_event("grant.requested");
+    let (event, _) = operator.wait_event("grant.requested");
     assert_eq!(event["data"]["request_id"], request_id);
     assert_eq!(event["data"]["principal"], "agent:hello-nurse");
     assert_eq!(event["data"]["reason"], "run the test suite");
     assert_eq!(event["data"]["ttl_secs"], 3600);
-    let reply = erin.request("grant.pending", json!({}));
+    let reply = operator.request("grant.pending", json!({}));
     let pending = reply["result"]["requests"].as_array().unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0]["request_id"], request_id);
 
     // Approve narrowed: subset of grants, 2 seconds not 3600.
-    let reply = erin.request(
+    let reply = operator.request(
         "grant.decide",
         json!({"request_id": request_id, "decision": "approve",
                "grants": ["process:run"], "ttl_secs": 2}),
@@ -1203,7 +1203,7 @@ fn approval_flow_narrowed_ttl_no_reconnect_then_expiry() {
     assert_eq!(approved.len(), 1);
     assert_eq!(approved[0]["grant"], "process:run");
     assert_eq!(approved[0]["expires_at"], expires_at);
-    assert_eq!(approved[0]["approved_by"], "erin@seat0");
+    assert_eq!(approved[0]["approved_by"], "operator@seat0");
 
     // Expiry denies visibly, naming the re-request path.
     std::thread::sleep(Duration::from_millis(2300));
@@ -1225,14 +1225,14 @@ fn approval_flow_narrowed_ttl_no_reconnect_then_expiry() {
         .all(|g| g["source"] == "config"));
 
     // Audit covers request, decide, and expiry.
-    let reply = erin.request("audit.list", json!({"limit": 100}));
+    let reply = operator.request("audit.list", json!({"limit": 100}));
     let entries = reply["result"]["entries"].as_array().unwrap();
     assert!(entries.iter().any(|e| e["method"] == "grant.request"
         && e["principal"] == "agent:hello-nurse"
         && e["result"] == "ok"));
     assert!(entries.iter().any(|e| e["method"] == "grant.decide"
         && e["decision"] == "approve"
-        && e["principal"] == "erin@seat0"));
+        && e["principal"] == "operator@seat0"));
     assert!(entries
         .iter()
         .any(|e| e["method"] == "grant.expired" && e["grant"] == "process:run"));
@@ -1241,16 +1241,16 @@ fn approval_flow_narrowed_ttl_no_reconnect_then_expiry() {
 #[test]
 fn once_grant_consumed_on_first_use() {
     let socket = start_daemon(APPROVAL_CONFIG);
-    let (mut erin, mut agent) = approval_clients(&socket);
+    let (mut operator, mut agent) = approval_clients(&socket);
 
     let reply = agent.request(
         "grant.request",
         json!({"grants": ["process:run"], "reason": "one command", "ttl_secs": "once"}),
     );
     let request_id = reply["result"]["request_id"].as_str().unwrap().to_string();
-    let _ = erin.wait_event("grant.requested");
+    let _ = operator.wait_event("grant.requested");
     // Approver omits ttl: as requested (once).
-    let reply = erin.request(
+    let reply = operator.request(
         "grant.decide",
         json!({"request_id": request_id, "decision": "approve"}),
     );
@@ -1276,15 +1276,15 @@ fn once_grant_consumed_on_first_use() {
 
 #[test]
 fn self_approval_refused_and_non_approver_denied() {
-    let config = "[[identities]]\nname = \"erin\"\nkind = \"human\"\n\
-        token = \"erin-token\"\ngrants = [\"agent:approve\"]\n\
+    let config = "[[identities]]\nname = \"operator\"\nkind = \"human\"\n\
+        token = \"operator-token\"\ngrants = [\"agent:approve\"]\n\
         [[identities]]\nname = \"bossy\"\nkind = \"agent\"\n\
         token = \"bossy-token\"\ngrants = [\"agent:approve\"]\n\
         [[identities]]\nname = \"plain\"\nkind = \"agent\"\n\
         token = \"plain-token\"\ngrants = []\n";
     let socket = start_daemon(config);
-    let mut erin = Client::connect(&socket);
-    assert_eq!(erin.hello("erin-token")["ok"], true);
+    let mut operator = Client::connect(&socket);
+    assert_eq!(operator.hello("operator-token")["ok"], true);
     let mut bossy = Client::connect(&socket);
     assert_eq!(bossy.hello("bossy-token")["ok"], true);
     let mut plain = Client::connect(&socket);
@@ -1315,9 +1315,9 @@ fn self_approval_refused_and_non_approver_denied() {
     assert_eq!(reply["error"]["code"], "denied");
 
     // Still pending for a real approver, who can decide it.
-    let reply = erin.request("grant.pending", json!({}));
+    let reply = operator.request("grant.pending", json!({}));
     assert_eq!(reply["result"]["requests"].as_array().unwrap().len(), 1);
-    let reply = erin.request(
+    let reply = operator.request(
         "grant.decide",
         json!({"request_id": request_id, "decision": "deny"}),
     );
@@ -1334,7 +1334,7 @@ fn superset_approval_invalid_narrowed_root_ok() {
     std::fs::create_dir_all(&sub).unwrap();
     std::fs::write(sub.join("note.txt"), "hi").unwrap();
     let socket = start_daemon(APPROVAL_CONFIG);
-    let (mut erin, mut agent) = approval_clients(&socket);
+    let (mut operator, mut agent) = approval_clients(&socket);
 
     let reply = agent.request(
         "grant.request",
@@ -1342,24 +1342,24 @@ fn superset_approval_invalid_narrowed_root_ok() {
                "reason": "read the notes"}),
     );
     let request_id = reply["result"]["request_id"].as_str().unwrap().to_string();
-    let _ = erin.wait_event("grant.requested");
+    let _ = operator.wait_event("grant.requested");
 
     // Wider root than requested: invalid, request survives.
-    let reply = erin.request(
+    let reply = operator.request(
         "grant.decide",
         json!({"request_id": request_id, "decision": "approve",
                "grants": ["files:read:/"]}),
     );
     assert_eq!(reply["error"]["code"], "invalid", "{reply}");
     // A grant never requested: invalid.
-    let reply = erin.request(
+    let reply = operator.request(
         "grant.decide",
         json!({"request_id": request_id, "decision": "approve",
                "grants": ["process:run"]}),
     );
     assert_eq!(reply["error"]["code"], "invalid");
     // Write where read was asked: invalid.
-    let reply = erin.request(
+    let reply = operator.request(
         "grant.decide",
         json!({"request_id": request_id, "decision": "approve",
                "grants": [format!("files:write:{}", dir.display())]}),
@@ -1367,7 +1367,7 @@ fn superset_approval_invalid_narrowed_root_ok() {
     assert_eq!(reply["error"]["code"], "invalid");
 
     // Narrowed to the subdirectory: approved, and confined.
-    let reply = erin.request(
+    let reply = operator.request(
         "grant.decide",
         json!({"request_id": request_id, "decision": "approve",
                "grants": [format!("files:read:{}", sub.display())]}),
@@ -1386,15 +1386,15 @@ fn superset_approval_invalid_narrowed_root_ok() {
 #[test]
 fn deny_then_identical_rerequest_rate_limited() {
     let socket = start_daemon(APPROVAL_CONFIG);
-    let (mut erin, mut agent) = approval_clients(&socket);
+    let (mut operator, mut agent) = approval_clients(&socket);
 
     let reply = agent.request(
         "grant.request",
         json!({"grants": ["process:run"], "reason": "please"}),
     );
     let request_id = reply["result"]["request_id"].as_str().unwrap().to_string();
-    let _ = erin.wait_event("grant.requested");
-    let reply = erin.request(
+    let _ = operator.wait_event("grant.requested");
+    let reply = operator.request(
         "grant.decide",
         json!({"request_id": request_id, "decision": "deny"}),
     );
@@ -1416,7 +1416,7 @@ fn deny_then_identical_rerequest_rate_limited() {
     );
     assert_eq!(reply["result"]["status"], "pending", "{reply}");
 
-    let reply = erin.request("audit.list", json!({"limit": 100}));
+    let reply = operator.request("audit.list", json!({"limit": 100}));
     let entries = reply["result"]["entries"].as_array().unwrap();
     assert!(entries
         .iter()
@@ -1429,15 +1429,15 @@ fn deny_then_identical_rerequest_rate_limited() {
 #[test]
 fn never_creates_standing_denial() {
     let socket = start_daemon(APPROVAL_CONFIG);
-    let (mut erin, mut agent) = approval_clients(&socket);
+    let (mut operator, mut agent) = approval_clients(&socket);
 
     let reply = agent.request(
         "grant.request",
         json!({"grants": ["process:run"], "reason": "please"}),
     );
     let request_id = reply["result"]["request_id"].as_str().unwrap().to_string();
-    let _ = erin.wait_event("grant.requested");
-    let reply = erin.request(
+    let _ = operator.wait_event("grant.requested");
+    let reply = operator.request(
         "grant.decide",
         json!({"request_id": request_id, "decision": "never"}),
     );
@@ -1454,7 +1454,7 @@ fn never_creates_standing_denial() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["result"]["status"], "denied");
     assert_eq!(reply["result"]["decision"], "never");
-    let reply = erin.request("grant.pending", json!({}));
+    let reply = operator.request("grant.pending", json!({}));
     assert_eq!(reply["result"]["requests"].as_array().unwrap().len(), 0);
 
     // A different grant set is a fresh question.
@@ -1464,7 +1464,7 @@ fn never_creates_standing_denial() {
     );
     assert_eq!(reply["result"]["status"], "pending");
 
-    let reply = erin.request("audit.list", json!({"limit": 100}));
+    let reply = operator.request("audit.list", json!({"limit": 100}));
     let entries = reply["result"]["entries"].as_array().unwrap();
     assert!(entries
         .iter()
@@ -1481,7 +1481,7 @@ fn pending_request_times_out() {
         grant_pending_timeout_secs: Some(1),
         ..Auth::default()
     });
-    let (mut erin, mut agent) = approval_clients(&socket);
+    let (mut operator, mut agent) = approval_clients(&socket);
 
     let reply = agent.request(
         "grant.request",
@@ -1494,11 +1494,11 @@ fn pending_request_times_out() {
     let (event, _) = agent.wait_event("grant.decided");
     assert_eq!(event["data"]["request_id"], request_id);
     assert_eq!(event["data"]["decision"], "timeout");
-    let reply = erin.request("grant.pending", json!({}));
+    let reply = operator.request("grant.pending", json!({}));
     assert_eq!(reply["result"]["requests"].as_array().unwrap().len(), 0);
 
     // Deciding a timed-out request: not_found, no resurrection.
-    let reply = erin.request(
+    let reply = operator.request(
         "grant.decide",
         json!({"request_id": request_id, "decision": "approve"}),
     );
@@ -1511,7 +1511,7 @@ fn pending_request_times_out() {
     );
     assert_eq!(reply["result"]["status"], "pending", "{reply}");
 
-    let reply = erin.request("audit.list", json!({"limit": 100}));
+    let reply = operator.request("audit.list", json!({"limit": 100}));
     let entries = reply["result"]["entries"].as_array().unwrap();
     assert!(entries
         .iter()
@@ -1521,12 +1521,12 @@ fn pending_request_times_out() {
 #[test]
 fn grant_list_gating_and_grant_revoke() {
     let socket = start_daemon(APPROVAL_CONFIG);
-    let (mut erin, mut agent) = approval_clients(&socket);
+    let (mut operator, mut agent) = approval_clients(&socket);
     let mut other = Client::connect(&socket);
     // Second agent connection as the same principal would
-    // share grants; use erin-token holder as "other" is
+    // share grants; use operator-token holder as "other" is
     // wrong, so check gating from the agent side instead:
-    // agent listing erin's grants needs agent:approve.
+    // agent listing operator's grants needs agent:approve.
     assert_eq!(other.hello("agent-token")["ok"], true);
 
     // Approve system:read for the session.
@@ -1535,9 +1535,9 @@ fn grant_list_gating_and_grant_revoke() {
         json!({"grants": ["system:read"], "reason": "dashboard"}),
     );
     let request_id = reply["result"]["request_id"].as_str().unwrap().to_string();
-    let _ = erin.wait_event("grant.requested");
+    let _ = operator.wait_event("grant.requested");
     assert_eq!(
-        erin.request(
+        operator.request(
             "grant.decide",
             json!({"request_id": request_id, "decision": "approve"}),
         )["ok"],
@@ -1558,21 +1558,21 @@ fn grant_list_gating_and_grant_revoke() {
         && g["uses_left"].is_null()));
 
     // Someone else's list without agent:approve: denied.
-    // With it (erin): fine.
-    let reply = agent.request("grant.list", json!({"principal": "erin@seat0"}));
+    // With it (operator): fine.
+    let reply = agent.request("grant.list", json!({"principal": "operator@seat0"}));
     assert_eq!(reply["error"]["code"], "denied");
-    let reply = erin.request("grant.list", json!({"principal": "agent:hello-nurse"}));
+    let reply = operator.request("grant.list", json!({"principal": "agent:hello-nurse"}));
     assert_eq!(reply["ok"], true, "{reply}");
-    let reply = erin.request("grant.list", json!({"principal": "agent:nobody"}));
+    let reply = operator.request("grant.list", json!({"principal": "agent:nobody"}));
     assert_eq!(reply["error"]["code"], "not_found");
 
     // Config grants are not grant-revocable; approved are.
-    let reply = erin.request(
+    let reply = operator.request(
         "grant.revoke",
         json!({"principal": "agent:hello-nurse", "grant": "audit:read"}),
     );
     assert_eq!(reply["error"]["code"], "invalid", "{reply}");
-    let reply = erin.request(
+    let reply = operator.request(
         "grant.revoke",
         json!({"principal": "agent:hello-nurse", "grant": "seat:read"}),
     );
@@ -1583,7 +1583,7 @@ fn grant_list_gating_and_grant_revoke() {
     );
     assert_eq!(reply["error"]["code"], "denied");
 
-    let reply = erin.request(
+    let reply = operator.request(
         "grant.revoke",
         json!({"principal": "agent:hello-nurse", "grant": "system:read"}),
     );
@@ -1594,7 +1594,7 @@ fn grant_list_gating_and_grant_revoke() {
     let reply = agent.request("system.info", json!({}));
     assert_eq!(reply["error"]["code"], "denied");
 
-    let reply = erin.request("audit.list", json!({"limit": 100}));
+    let reply = operator.request("audit.list", json!({"limit": 100}));
     let entries = reply["result"]["entries"].as_array().unwrap();
     assert!(entries.iter().any(|e| e["method"] == "grant.revoke"
         && e["target"] == "agent:hello-nurse"
@@ -1604,9 +1604,9 @@ fn grant_list_gating_and_grant_revoke() {
 
 #[test]
 fn hashed_token_hello_and_plaintext_compat() {
-    let hash = rust_services::sha256::hex(&rust_services::sha256::sha256(b"erin-secret"));
+    let hash = rust_services::sha256::hex(&rust_services::sha256::sha256(b"operator-secret"));
     let config = format!(
-        "[[identities]]\nname = \"erin\"\nkind = \"human\"\n\
+        "[[identities]]\nname = \"operator\"\nkind = \"human\"\n\
          token_sha256 = \"{hash}\"\ngrants = [\"system:read\"]\n\
          [[identities]]\nname = \"legacy-agent\"\nkind = \"agent\"\n\
          token = \"plain-token\"\ngrants = [\"system:read\"]\n"
@@ -1614,11 +1614,11 @@ fn hashed_token_hello_and_plaintext_compat() {
     let socket = start_daemon(&config);
 
     // Correct token against the hash: in.
-    let mut erin = Client::connect(&socket);
-    let hello = erin.hello("erin-secret");
+    let mut operator = Client::connect(&socket);
+    let hello = operator.hello("operator-secret");
     assert_eq!(hello["ok"], true, "{hello}");
-    assert_eq!(hello["result"]["principal"], "erin@seat0");
-    assert_eq!(erin.request("system.info", json!({}))["ok"], true);
+    assert_eq!(hello["result"]["principal"], "operator@seat0");
+    assert_eq!(operator.request("system.info", json!({}))["ok"], true);
 
     // The hash itself is not a credential.
     let mut impostor = Client::connect(&socket);
@@ -1628,7 +1628,7 @@ fn hashed_token_hello_and_plaintext_compat() {
 
     // Wrong token: denied + closed, same as always.
     let mut wrong = Client::connect(&socket);
-    let hello = wrong.hello("erin-secre");
+    let hello = wrong.hello("operator-secre");
     assert_eq!(hello["error"]["code"], "denied");
     assert!(wrong.recv().is_none());
 
@@ -1641,8 +1641,8 @@ fn hashed_token_hello_and_plaintext_compat() {
 fn state_file_persistence_across_restart() {
     let dir = temp_dir("state");
     let state_path = dir.join("state.ndjson");
-    let config = "[[identities]]\nname = \"erin\"\nkind = \"human\"\n\
-        token = \"erin-token\"\ngrants = [\"agent:approve\", \"audit:read:all\"]\n\
+    let config = "[[identities]]\nname = \"operator\"\nkind = \"human\"\n\
+        token = \"operator-token\"\ngrants = [\"agent:approve\", \"audit:read:all\"]\n\
         [[identities]]\nname = \"gone\"\nkind = \"agent\"\n\
         token = \"gone-token\"\ngrants = [\"system:read\"]\n\
         [[identities]]\nname = \"noisy\"\nkind = \"agent\"\n\
@@ -1658,12 +1658,12 @@ fn state_file_persistence_across_restart() {
     // First daemon lifetime: revoke one identity, "never"
     // another's request, approve+revoke a third's grant.
     let socket = start_daemon_auth(make_auth());
-    let mut erin = Client::connect(&socket);
-    assert_eq!(erin.hello("erin-token")["ok"], true);
+    let mut operator = Client::connect(&socket);
+    assert_eq!(operator.hello("operator-token")["ok"], true);
 
     let mut gone = Client::connect(&socket);
     assert_eq!(gone.hello("gone-token")["ok"], true);
-    let reply = erin.request("identity.revoke", json!({"principal": "agent:gone"}));
+    let reply = operator.request("identity.revoke", json!({"principal": "agent:gone"}));
     assert_eq!(reply["ok"], true, "{reply}");
 
     let mut noisy = Client::connect(&socket);
@@ -1673,9 +1673,9 @@ fn state_file_persistence_across_restart() {
         json!({"grants": ["process:run"], "reason": "please"}),
     );
     let request_id = reply["result"]["request_id"].as_str().unwrap().to_string();
-    let _ = erin.wait_event("grant.requested");
+    let _ = operator.wait_event("grant.requested");
     assert_eq!(
-        erin.request(
+        operator.request(
             "grant.decide",
             json!({"request_id": request_id, "decision": "never"}),
         )["ok"],
@@ -1690,9 +1690,9 @@ fn state_file_persistence_across_restart() {
         json!({"grants": ["system:read"], "reason": "dashboard"}),
     );
     let request_id = reply["result"]["request_id"].as_str().unwrap().to_string();
-    let _ = erin.wait_event("grant.requested");
+    let _ = operator.wait_event("grant.requested");
     assert_eq!(
-        erin.request(
+        operator.request(
             "grant.decide",
             json!({"request_id": request_id, "decision": "approve"}),
         )["ok"],
@@ -1701,13 +1701,13 @@ fn state_file_persistence_across_restart() {
     let _ = temp.wait_event("grant.decided");
     assert_eq!(temp.request("system.info", json!({}))["ok"], true);
     assert_eq!(
-        erin.request(
+        operator.request(
             "grant.revoke",
             json!({"principal": "agent:temp", "grant": "system:read"}),
         )["ok"],
         true
     );
-    drop(erin);
+    drop(operator);
     drop(gone);
     drop(noisy);
     drop(temp);
@@ -1750,8 +1750,8 @@ fn state_file_persistence_across_restart() {
         .all(|g| g["source"] == "config"));
 
     // No state writes were dropped along the way.
-    let mut erin = Client::connect(&socket);
-    assert_eq!(erin.hello("erin-token")["ok"], true);
-    let reply = erin.request("audit.list", json!({"limit": 5}));
+    let mut operator = Client::connect(&socket);
+    assert_eq!(operator.hello("operator-token")["ok"], true);
+    let reply = operator.request("audit.list", json!({"limit": 5}));
     assert_eq!(reply["result"]["state_write_dropped"], 0);
 }

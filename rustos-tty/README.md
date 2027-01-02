@@ -47,7 +47,7 @@ To see the console directly, boot QEMU with a display instead of
 qemu-system-x86_64 -machine q35,accel=tcg -m 512M \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
   -drive if=pflash,format=raw,file=/tmp/OVMF_VARS.fd \
-  -drive format=raw,file=/media/infektedpc/1TB/Workspace/disk.img \
+  -drive format=raw,file=~/Workspace/disk.img \
   -serial stdio -display gtk
 ```
 

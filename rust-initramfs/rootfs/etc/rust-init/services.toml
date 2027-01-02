@@ -3,7 +3,7 @@
 # hosted by rust-shell-host on DRM scanout. This replaces the
 # Wayland launcher stack as the session; that manifest is kept
 # beside this one as services-launcher.toml (fallback / proof
-# of the compositor path, proven on Joel's box 2026-12-18).
+# of the compositor path, proven on the development workstation 2026-12-18).
 #
 # Boot shape:
 #   seat-manager   opens GPU + both input nodes, serves fds

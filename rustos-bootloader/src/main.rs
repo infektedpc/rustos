@@ -34,6 +34,9 @@ OPTIONS:
                      no fs (`open` answers -ENOENT).
 ";
 
+/// Parse flags and build the bootable disk image (UEFI/GPT default,
+/// BIOS or FAT variants).
+/// Headless; hands off to the kernel, which brings up the UI.
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") || args.is_empty() {

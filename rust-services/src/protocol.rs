@@ -164,7 +164,7 @@ pub fn check_version(msg: &Value) -> Result<(), SvcError> {
 /// # mints one from stdin). Plain `token` still parses,
 /// # with a startup warning.
 /// [[identities]]
-/// name = "erin"
+/// name = "operator"
 /// kind = "human"            # human | agent | component
 /// token_sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
 /// grants = ["agent:approve", "audit:read:all", "system:read"]
@@ -173,7 +173,7 @@ pub fn check_version(msg: &Value) -> Result<(), SvcError> {
 /// name = "agent-1"
 /// kind = "agent"
 /// token = "another-long-random-token"
-/// grants = ["files:read:/home/erin", "process:run"]
+/// grants = ["files:read:/home/operator", "process:run"]
 /// expires_at = 1799999999   # optional, Unix seconds
 ///
 /// # Legacy token -> grants. Still parses: each entry becomes
@@ -375,18 +375,18 @@ mod tests {
     #[test]
     fn explicit_identities_parse() {
         let config = Config::from_toml(
-            "[[identities]]\nname = \"erin\"\nkind = \"human\"\n\
-             token = \"tok-erin\"\ngrants = [\"agent:approve\", \"audit:read:all\"]\n\
+            "[[identities]]\nname = \"operator\"\nkind = \"human\"\n\
+             token = \"tok-operator\"\ngrants = [\"agent:approve\", \"audit:read:all\"]\n\
              [[identities]]\nname = \"agent-1\"\nkind = \"agent\"\n\
              token = \"tok-agent\"\ngrants = [\"process:run\"]\n\
              expires_at = 1799999999\n",
         )
         .unwrap();
         assert_eq!(config.identities.len(), 2);
-        let erin = &config.identities[0];
-        assert_eq!(erin.kind, IdentityKind::Human);
-        assert!(erin.caps.agent_approve());
-        assert!(erin.caps.audit_read_all());
+        let operator = &config.identities[0];
+        assert_eq!(operator.kind, IdentityKind::Human);
+        assert!(operator.caps.agent_approve());
+        assert!(operator.caps.audit_read_all());
         let agent = &config.identities[1];
         assert_eq!(agent.kind, IdentityKind::Agent);
         assert_eq!(agent.expires_at, Some(1799999999));
@@ -425,14 +425,14 @@ mod tests {
         // normalization.
         let hash = crate::sha256::hex(&crate::sha256::sha256(b"sekrit"));
         let config = Config::from_toml(&format!(
-            "[[identities]]\nname = \"erin\"\nkind = \"human\"\n\
+            "[[identities]]\nname = \"operator\"\nkind = \"human\"\n\
              token_sha256 = \"{}\"\ngrants = [\"agent:approve\"]\n",
             hash.to_ascii_uppercase()
         ))
         .unwrap();
-        let erin = &config.identities[0];
-        assert_eq!(erin.proof, TokenProof::Sha256Hex(hash.clone()));
-        assert!(erin.proof.matches("sekrit", &hash));
+        let operator = &config.identities[0];
+        assert_eq!(operator.proof, TokenProof::Sha256Hex(hash.clone()));
+        assert!(operator.proof.matches("sekrit", &hash));
         assert!(config.plaintext_principals().is_empty());
 
         // Plaintext principals are named for the warning.

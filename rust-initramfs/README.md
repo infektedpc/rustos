@@ -54,7 +54,7 @@ devtmpfs mounted by `rust-init` Stage 0.
 
 BusyBox is GPL-2.0 software, built from source or taken
 as a prebuilt static binary. Two routes, both run on
-Joel's box (this sandbox has no cross toolchain and no
+the development workstation (this sandbox has no cross toolchain and no
 network for the download):
 
 **Route 1 — build from source (recommended for RISC-V,
@@ -134,7 +134,7 @@ Warnings — a service fails to spawn, or a default is used:
 ## Booting it (on-box, QEMU — still owed)
 
 This sandbox has no QEMU, so no boot has been run here.
-On Joel's box, with a Linux kernel image for the target:
+On the development workstation, with a Linux kernel image for the target:
 
 ```bash
 # RISC-V 64:

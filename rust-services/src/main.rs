@@ -37,6 +37,8 @@ use std::sync::Arc;
 
 use rust_services::{bind, serve, Auth, Config};
 
+/// Print the daemon command line to stderr and exit 2.
+/// Headless service; the shell UI reaches it over its socket.
 fn usage() -> ! {
     eprintln!(
         "usage: rust-services [--socket <path>] [--config <toml>] \
@@ -72,6 +74,9 @@ fn hash_token() -> ! {
     std::process::exit(0);
 }
 
+/// Parse a non-negative seconds value for `flag`, or print usage and
+/// exit.
+/// Headless argument helper.
 fn parse_secs(flag: &str, value: Option<String>) -> u64 {
     match value.and_then(|v| v.parse::<u64>().ok()) {
         Some(secs) => secs,
@@ -82,6 +87,9 @@ fn parse_secs(flag: &str, value: Option<String>) -> u64 {
     }
 }
 
+/// Parse daemon flags and serve the capability-gated
+/// hardware-services socket the desktop UI's approval cards and
+/// grants flow through.
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
     if args.peek().map(String::as_str) == Some("hash-token") {

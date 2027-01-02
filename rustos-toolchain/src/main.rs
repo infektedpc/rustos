@@ -33,6 +33,8 @@ FLAGS:
     --dry-run  With install: print the rustup commands instead of running them.
 ";
 
+/// Dispatch check/doctor/install for the build environment.
+/// Headless developer tool; no UI surface.
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
 

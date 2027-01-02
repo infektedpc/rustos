@@ -18,6 +18,9 @@
 
 use rust_shell::{run, ShellOptions};
 
+/// Print the launcher command line to stderr and exit 2.
+/// Headless: the launcher window itself is drawn by
+/// `rust_shell::run`.
 fn usage() -> ! {
     eprintln!(
         "usage: rust-shell [--socket <wayland-socket>] [--supervisor <initctl-socket>] [--manifest <services.toml>] [--width <px>] [--height <px>]"
@@ -25,6 +28,9 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+/// Parse launcher flags, validate the window size, and run the
+/// launcher UI (service list the operator launches from) until Esc or
+/// disconnect.
 fn main() {
     let mut opts = ShellOptions::default();
     let mut args = std::env::args().skip(1);

@@ -4,6 +4,9 @@
 use rustos_shell::{Shell, PROMPT};
 use std::io::{BufRead, Write};
 
+/// Host entry point: run the shell REPL (or one `--eval` command)
+/// against the seeded in-memory filesystem.
+/// This is the text UI the bare-metal shell mirrors.
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut shell = Shell::with_seeded_fs();

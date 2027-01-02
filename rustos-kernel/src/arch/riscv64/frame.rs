@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn dispatcher_supervisor_external_is_nine_not_eleven() {
-        // On-box regression (round 4): Joel pressed "h" (UART IRQ
+        // On-box regression (round 4): the operator pressed "h" (UART IRQ
         // 10 via the PLIC) and the log showed `riscv: TRAP unknown
         // interrupt scause=0x8000000000000009 sepc=0x80200088;
         // halting`. The dispatcher mapped 11 (the MACHINE
